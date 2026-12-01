@@ -8,7 +8,15 @@ const checkProgressDetail = document.getElementById("check-progress-detail");
 const summaryBody = document.getElementById("summary-body");
 const summaryActions = document.getElementById("summary-actions");
 const pauseBtn = document.getElementById("pause-btn");
+const checkHistoryBtn = document.getElementById("check-history-btn");
+const checkHistoryDropdown = document.getElementById("check-history-dropdown");
+const checkHistoryBadge = document.getElementById("check-history-badge");
 let lastSummary = [];
+
+// Last completed scan, kept across reloads so its results stay available from
+// the dropdown beside the check button.
+const LAST_SCAN_KEY = "mrt_last_scan";
+let lastScan = _loadLastScan();
 
 function parseProgressMessage(msg) {
   // Server: "Checking 2 source(s) (MB, ITUNES) - artist 7 of 24: Name..."
@@ -17,6 +25,133 @@ function parseProgressMessage(msg) {
   return { counter: "", detail: msg || "" };
 }
 
+function _loadLastScan() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAST_SCAN_KEY) || "null");
+    if (!saved || !Array.isArray(saved.summary)) return null;
+    saved.failed = Array.isArray(saved.failed) ? saved.failed : [];
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
+function _saveLastScan(scan) {
+  try {
+    localStorage.setItem(LAST_SCAN_KEY, JSON.stringify(scan));
+  } catch {
+    // Storage can be full or disabled; the in-memory copy still works.
+  }
+}
+
+function _lastScanTotal(scan = lastScan) {
+  if (!scan || !Array.isArray(scan.summary)) return 0;
+  return scan.summary.reduce(
+    (sum, s) => sum + (Array.isArray(s.new_releases) ? s.new_releases.length : 0),
+    0,
+  );
+}
+
+function _formatScanTime(value) {
+  const date = new Date(value);
+  if (isNaN(date.getTime())) return "";
+  const now = new Date();
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (date.toDateString() === now.toDateString()) return `today at ${time}`;
+  const day = date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${day} at ${time}`;
+}
+
+function _updateCheckHistoryBadge() {
+  if (!checkHistoryBadge || !checkHistoryBtn) return;
+  const total = _lastScanTotal();
+  if (total > 0) {
+    checkHistoryBadge.textContent = total > 99 ? "99+" : String(total);
+    checkHistoryBadge.classList.remove("hidden");
+    checkHistoryBtn.title = `${total} new release(s) in last scan — show last scan results`;
+  } else {
+    checkHistoryBadge.textContent = "";
+    checkHistoryBadge.classList.add("hidden");
+    checkHistoryBtn.title = "Show last scan results";
+  }
+}
+
+function renderCheckHistory() {
+  if (!checkHistoryDropdown) return;
+  if (!lastScan) {
+    checkHistoryDropdown.innerHTML = `
+      <div class="check-history-header">
+        <div>
+          <div class="check-history-title">Last scan</div>
+          <div class="check-history-meta">No completed scan yet</div>
+        </div>
+        <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results">✕</button>
+      </div>
+    `;
+    _updateCheckHistoryBadge();
+    return;
+  }
+
+  const total = _lastScanTotal();
+  const failed = lastScan.failed || [];
+  const scope = lastScan.artistName ? `Checked ${lastScan.artistName}` : "All artists";
+  const meta = [scope, _formatScanTime(lastScan.finishedAt)].filter(Boolean).join(" · ");
+  const results = total > 0
+    ? `<div class="popup-results check-history-results">${renderSummary(lastScan.summary, "")}</div>`
+    : `<p class="check-history-empty">No new releases found.</p>`;
+  const failedHtml = failed.length
+    ? `<div class="check-history-failed">Could not check: ${failed.map(n => esc(n)).join(", ")}</div>`
+    : "";
+  const viewAction = total > 0
+    ? `<button type="button" class="check-btn" data-action="view-new-results">View new in feed</button>`
+    : "";
+
+  checkHistoryDropdown.innerHTML = `
+    <div class="check-history-header">
+      <div>
+        <div class="check-history-title">Last scan</div>
+        <div class="check-history-meta">${esc(meta)}</div>
+      </div>
+      <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results">✕</button>
+    </div>
+    <div class="check-history-status">${esc(total)} new release(s)${failed.length ? ` · ${failed.length} failed` : ""}</div>
+    ${results}
+    ${failedHtml}
+    <div class="check-history-actions">${viewAction}</div>
+  `;
+  _updateCheckHistoryBadge();
+}
+
+function closeCheckHistory() {
+  if (!checkHistoryDropdown) return;
+  checkHistoryDropdown.classList.add("hidden");
+  if (checkHistoryBtn) checkHistoryBtn.setAttribute("aria-expanded", "false");
+}
+
+function toggleCheckHistory() {
+  if (!checkHistoryDropdown) return;
+  if (!checkHistoryDropdown.classList.contains("hidden")) {
+    closeCheckHistory();
+    return;
+  }
+  closeCheckPopup();
+  renderCheckHistory();
+  checkHistoryDropdown.classList.remove("hidden");
+  if (checkHistoryBtn) checkHistoryBtn.setAttribute("aria-expanded", "true");
+}
+
+// Close the last-scan dropdown when clicking outside it.
+document.addEventListener("click", e => {
+  if (!checkHistoryDropdown || checkHistoryDropdown.classList.contains("hidden")) return;
+  if (!checkHistoryDropdown.contains(e.target) && !(checkHistoryBtn && checkHistoryBtn.contains(e.target))) {
+    closeCheckHistory();
+  }
+});
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeCheckHistory();
+});
+
 let scanRunning = false;
 let scanPaused = false;
 let currentSkip = 0; // How many artists have been fully checked (for resume)
@@ -24,6 +159,7 @@ let activeSource = null; // Current EventSource connection
 let partialSummary = []; // Accumulated results across pause/resume cycles
 let scanStartTime = 0;
 let scanArtistFilter = "";
+let scanArtistName = "";
 let lastFailed = [];
 
 function retryFailed() {
@@ -56,6 +192,7 @@ function toggleCheckPopup() {
 }
 
 function openCheckPopup() {
+  closeCheckHistory();
   const filtersEl = document.querySelector(".filters");
   const scrollY = window.scrollY || window.pageYOffset;
   const btnRect = checkBtn.getBoundingClientRect();
@@ -109,6 +246,7 @@ function runCheck(skip = 0) {
   scanStartTime = Date.now();
   // Snapshot filter at scan start so mid-scan filter changes don't corrupt resume
   scanArtistFilter = activeArtistFilterId || "";
+  scanArtistName = scanArtistFilter ? (_getArtistName(scanArtistFilter) || "") : "";
   lastFailed = [];
 
   // Build URL with artist_id if a specific artist is selected
@@ -240,6 +378,18 @@ function runCheck(skip = 0) {
         if (summaryActions) summaryActions.classList.add("hidden");
       }
 
+      // Keep this completed run available from the dropdown beside the button.
+      lastScan = {
+        finishedAt: new Date().toISOString(),
+        durationSeconds: elapsed,
+        artistName: scanArtistName,
+        summary: mergedSummary,
+        failed: failedNames,
+      };
+      _saveLastScan(lastScan);
+      _updateCheckHistoryBadge();
+      if (!checkHistoryDropdown.classList.contains("hidden")) renderCheckHistory();
+
       // Reset state for next scan
       partialSummary = [];
       currentSkip = 0;
@@ -284,9 +434,9 @@ function playChime() {
   } catch { /* ignore */ }
 }
 
-function renderSummary(summary) {
+function renderSummary(summary, heading = "New Releases Found") {
   return html`
-    <h3>New Releases Found</h3>
+    ${heading ? html`<h3>${heading}</h3>` : ""}
     ${summary.map(s => html`
       <div class="summary-artist">
         <button class="summary-artist-name"${raw(dataAttrs({ action: "jump-to-artist", artist: s.artist }))}>${s.artist}</button>
@@ -300,6 +450,7 @@ function jumpToArtistFromSummary(artistName) {
   const match = (_artistsCache || []).find(a => a.name === artistName);
   if (match) {
     closeCheckPopup();
+    closeCheckHistory();
     selectArtist(String(match.id));
     if (location.hash !== "#/feed") location.hash = "#/feed";
   }
@@ -307,10 +458,13 @@ function jumpToArtistFromSummary(artistName) {
 
 function viewNewResults() {
   closeCheckPopup();
+  closeCheckHistory();
   filterUnseen.checked = true;
   document.getElementById("filter-hidden").checked = false;
   updateResetFiltersBtn();
   if (location.hash !== "#/feed") location.hash = "#/feed";
   loadReleases();
 }
+
+_updateCheckHistoryBadge();
 

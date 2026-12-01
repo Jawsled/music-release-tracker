@@ -192,7 +192,7 @@ async def _startup_refresh():
     Mirrors the /api/check logic: one pass over all artists plus a single
     retry pass for transient failures. Progress lands in the Scan Logs.
     """
-    artists = db.get_all_artists()
+    artists = db.get_all_artists(include_archived=False)
     if not artists:
         return
     _add_log("INFO", f"Startup refresh: checking {len(artists)} artist(s) for new releases...")
@@ -1445,6 +1445,19 @@ async def unlink_artist_bandcamp(artist_id: int):
     return {"status": "unlinked", "artist": artist}
 
 
+class ArchiveUpdate(BaseModel):
+    archived: bool = True
+
+
+@app.post("/api/artists/{artist_id}/archive")
+async def set_artist_archived(artist_id: int, body: ArchiveUpdate):
+    """Archive an artist so full scans skip it, or unarchive to include it again."""
+    artist = db.set_artist_archived(artist_id, body.archived)
+    if artist is None:
+        return {"status": "error", "message": "Artist not found"}
+    return {"status": "ok", "artist": artist}
+
+
 class DisambiguationUpdate(BaseModel):
     disambiguation: str = ""
 
@@ -1500,6 +1513,7 @@ async def import_artists(request: Request):
         soundcloud_permalink = entry.get("soundcloud_permalink")
         bandcamp_url = entry.get("bandcamp_url")
         bandcamp_band_id = entry.get("bandcamp_band_id")
+        archived = bool(entry.get("archived", False))
         if bandcamp_url:
             # Accept full URLs from hand-edited exports; store the bare host.
             bandcamp_url = (
@@ -1535,6 +1549,7 @@ async def import_artists(request: Request):
                 soundcloud_permalink=soundcloud_permalink,
                 bandcamp_url=bandcamp_url,
                 bandcamp_band_id=bandcamp_band_id,
+                archived=archived,
             )
             added += 1
         except Exception as e:
@@ -2234,14 +2249,20 @@ def _error_message(e: Exception) -> str:
 @app.get("/api/check")
 async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(None)):
     async def event_stream():
-        artists = db.get_all_artists()
+        all_artists = db.get_all_artists()
 
-        # Filter to specific artist if artist_id is provided
+        # A full scan skips archived artists; checking one artist explicitly is
+        # a manual override, so it runs even when that artist is archived.
         if artist_id is not None:
-            artists = [a for a in artists if a["id"] == artist_id]
+            artists = [a for a in all_artists if a["id"] == artist_id]
             if not artists:
                 yield _sse({"type": "done", "message": "Artist not found.", "summary": []})
                 return
+        else:
+            artists = [a for a in all_artists if not a.get("archived")]
+            skipped_archived = len(all_artists) - len(artists)
+            if skipped_archived:
+                _add_log("INFO", f"Skipping {skipped_archived} archived artist(s) in full scan")
 
         total = len(artists)
 

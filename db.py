@@ -12,7 +12,7 @@ from pathlib import Path
 DB_PATH = str(Path(__file__).resolve().parent / "music-release-tracker.db")
 
 # Bump when the artist export gains a field so importers can adapt.
-ARTISTS_EXPORT_VERSION = 4
+ARTISTS_EXPORT_VERSION = 5
 # Number of automatic artist JSON snapshots kept in BACKUP/.
 ARTIST_BACKUP_KEEP = 30
 
@@ -162,6 +162,7 @@ def init_db():
         "ALTER TABLE releases ADD COLUMN dedup_ignored INTEGER DEFAULT 0",
         "ALTER TABLE artists ADD COLUMN bandcamp_url TEXT",
         "ALTER TABLE artists ADD COLUMN bandcamp_band_id TEXT",
+        "ALTER TABLE artists ADD COLUMN archived INTEGER DEFAULT 0",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_id TEXT",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_type TEXT",
     ]
@@ -308,6 +309,7 @@ def _artists_export_payload(artists: list[dict]) -> dict:
                 "soundcloud_permalink": a.get("soundcloud_permalink"),
                 "bandcamp_url": a.get("bandcamp_url"),
                 "bandcamp_band_id": a.get("bandcamp_band_id"),
+                "archived": bool(a.get("archived")),
             }
             for a in artists
         ],
@@ -401,15 +403,17 @@ def add_artist(
     soundcloud_permalink: str | None = None,
     bandcamp_url: str | None = None,
     bandcamp_band_id: str | None = None,
+    archived: bool = False,
 ) -> dict:
     conn = get_db()
     cursor = conn.execute(
         "INSERT INTO artists (mbid, name, disambiguation, itunes_artist_id, "
-        "soundcloud_permalink, bandcamp_url, bandcamp_band_id, added_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "soundcloud_permalink, bandcamp_url, bandcamp_band_id, archived, added_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             mbid, name, disambiguation, itunes_artist_id,
-            soundcloud_permalink, bandcamp_url, bandcamp_band_id, _now_iso(),
+            soundcloud_permalink, bandcamp_url, bandcamp_band_id,
+            1 if archived else 0, _now_iso(),
         ),
     )
     _maybe_commit()
@@ -428,10 +432,18 @@ def remove_artist(artist_id: int):
     _maybe_commit()
 
 
-def get_all_artists() -> list[dict]:
+def get_all_artists(include_archived: bool = True) -> list[dict]:
+    """Return tracked artists, excluding archived ones when requested.
+
+    Archive excludes an artist from full scans, not from the library: the
+    Artists page and feed still receive them unless ``include_archived`` is
+    False.
+    """
     conn = get_db()
     rows = conn.execute("SELECT * FROM artists ORDER BY name").fetchall()
     artists = [dict(r) for r in rows]
+    if not include_archived:
+        artists = [a for a in artists if not a.get("archived")]
     # SQLite's BINARY collation sorts case-sensitively (all-caps before all
     # lowercase) and scatters accented names by codepoint — sort naturally.
     artists.sort(key=lambda a: _artist_sort_key(a.get("name", "")))
@@ -660,6 +672,18 @@ def update_artist_disambiguation(artist_id: int, disambiguation: str) -> dict | 
     conn.execute(
         "UPDATE artists SET disambiguation = ? WHERE id = ?",
         ((disambiguation or "").strip()[:200], artist_id),
+    )
+    _maybe_commit()
+    row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_artist_archived(artist_id: int, archived: bool) -> dict | None:
+    """Archive an artist (skip in full scans) or restore them to scans."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE artists SET archived = ? WHERE id = ?",
+        (1 if archived else 0, artist_id),
     )
     _maybe_commit()
     row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()

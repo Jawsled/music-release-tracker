@@ -66,7 +66,7 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 /* Filters - two rows: scope (row 1) + refine (row 2) */
 .filters { position: relative; display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 1.25rem; overflow: visible; }
 .filters-row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
-.filters-row-scope .check-now-btn { margin-left: auto; }
+.filters-row-scope .check-control { margin-left: auto; }
 .filters-row-refine .mark-seen-link { margin-left: auto; }
 .link-btn { background: transparent; border: none; color: var(--text-dim); font-size: 0.8rem; cursor: pointer; padding: 0.35rem 0.5rem; border-radius: 5px; white-space: nowrap; text-decoration: underline; text-underline-offset: 2px; }
 .link-btn:hover { color: var(--text-soft); background: rgba(255,255,255,0.05); text-decoration: none; }
@@ -265,8 +265,11 @@ a.result-pill:hover { border-color: var(--text-faint); color: var(--text-strong)
 /* Artist list */
 .artist-list { display: flex; flex-direction: column; gap: 0.5rem; }
 .artist-item { background: var(--surface); padding: 0.6rem 0.75rem 0.6rem 1rem; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; min-height: 56px; }
+.artist-item.archived { opacity: 0.65; }
+.artist-item.archived:hover { opacity: 0.85; }
 .artist-identity { display: flex; align-items: baseline; flex-wrap: nowrap; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .artist-item .artist-name { font-weight: 600; font-size: 0.95rem; white-space: nowrap; flex-shrink: 0; }
+.artist-archived-badge { display: inline-flex; align-items: center; background: var(--border-hover); color: var(--text-soft); font-size: 0.65rem; font-weight: 700; padding: 0.1rem 0.4rem; border-radius: 3px; letter-spacing: 0.04em; text-transform: uppercase; flex-shrink: 0; margin-left: 0.5rem; }
 .artist-item .artist-disambig { color: var(--text-dim); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; margin-left: 0.25rem; }
 .artist-item .artist-source-icons { display: inline-flex; align-items: center; gap: 0.2rem; flex-shrink: 0; }
 
@@ -305,6 +308,35 @@ a.source-icon-btn { text-decoration: none; }
 
 /* Check Now Popup */
 .hidden { display: none !important; }
+
+.check-control { position: relative; display: inline-flex; align-items: stretch; flex-shrink: 0; }
+.check-control .check-now-btn { border-radius: 6px 0 0 6px; }
+.check-history-btn { position: relative; border-radius: 0 6px 6px 0; border-left: 1px solid rgba(0,0,0,0.28); padding-left: 0.55rem; padding-right: 0.55rem; }
+.check-history-badge { position: absolute; top: -7px; right: -7px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 9px; background: var(--danger); color: var(--white); font-size: 0.62rem; font-weight: 700; line-height: 16px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,0.5); }
+
+.check-history-dropdown {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 360px;
+    max-width: calc(100vw - 2rem);
+    background: linear-gradient(135deg, var(--surface) 0%, var(--surface-raised) 100%);
+    border: 1px solid rgba(200,200,200,0.15);
+    border-radius: 12px;
+    padding: 0.9rem 1rem;
+    z-index: 250;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.6), 0 0 0 1px rgba(200,200,200,0.05);
+}
+
+.check-history-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; }
+.check-history-title { color: var(--text-heading); font-size: 0.9rem; font-weight: 700; }
+.check-history-meta { color: var(--text-dim); font-size: 0.74rem; margin-top: 0.15rem; }
+.check-history-status { color: var(--text-soft); font-size: 0.82rem; font-weight: 600; margin-top: 0.55rem; }
+.check-history-results { max-height: 300px; margin-top: 0.45rem; }
+.check-history-empty { color: var(--text-muted); font-size: 0.82rem; margin-top: 0.65rem; }
+.check-history-failed { color: var(--danger); font-size: 0.76rem; margin-top: 0.55rem; }
+.check-history-actions { display: flex; justify-content: flex-end; margin-top: 0.7rem; }
+.check-history-actions:empty { display: none; }
 
 .check-popup {
     position: absolute;
@@ -509,6 +541,7 @@ a.source-icon-btn { text-decoration: none; }
 
 @media (max-width: 600px) {
     .check-popup { width: 95%; max-width: none; }
+    .check-history-dropdown { width: calc(100vw - 2rem); }
     .dropdown-menu { width: calc(100vw - 2rem); left: -1rem; }
 }
 

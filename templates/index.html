@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Music Release Tracker</title>
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-    <link rel="stylesheet" href="/static/style.css?v=23">
+    <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
     <header class="app-header">
@@ -162,7 +162,14 @@
 
                     <label class="checkbox-label"><input type="checkbox" id="filter-unseen"> New only</label>
                     <label class="checkbox-label" title="Show only hidden releases"><input type="checkbox" id="filter-hidden" data-change-action="load-releases"> Hidden only</label>
-                    <button id="check-btn" class="check-btn check-now-btn">Check All Artists</button>
+                    <div class="check-control">
+                        <button id="check-btn" class="check-btn check-now-btn" title="Check all artists — archived artists are skipped">Check All Artists</button>
+                        <button type="button" id="check-history-btn" class="check-btn check-history-btn" data-action="toggle-check-history" aria-haspopup="true" aria-expanded="false" aria-label="Show last scan results" title="Show last scan results">
+                            <span aria-hidden="true">▾</span>
+                            <span id="check-history-badge" class="check-history-badge hidden" aria-hidden="true"></span>
+                        </button>
+                        <div id="check-history-dropdown" class="check-history-dropdown hidden" role="dialog" aria-label="Last scan results"></div>
+                    </div>
                 </div>
                 <div class="filters-row filters-row-refine">
                     <!-- Release type: toggle chips (multi-select; none selected = all) -->
@@ -327,9 +334,9 @@
     </div>
 
     <script src="/static/js/core.js?v=25"></script>
-    <script src="/static/js/feed.js?v=28"></script>
-    <script src="/static/js/artists.js?v=30"></script>
-    <script src="/static/js/check.js?v=24"></script>
+    <script src="/static/js/feed.js?v=30"></script>
+    <script src="/static/js/artists.js?v=32"></script>
+    <script src="/static/js/check.js?v=26"></script>
     <script src="/static/js/misc.js?v=24"></script>
     <script src="/static/js/panels.js?v=26"></script>
     <script src="/static/js/modal.js?v=28"></script>
