@@ -16,6 +16,8 @@ let lastSummary = [];
 // Last completed scan, kept across reloads so its results stay available from
 // the dropdown beside the check button.
 const LAST_SCAN_KEY = "mrt_last_scan";
+// Bump when the stored summary format changes (v2 = filtered after dedup).
+const LAST_SCAN_VERSION = 2;
 let lastScan = _loadLastScan();
 
 function parseProgressMessage(msg) {
@@ -28,7 +30,7 @@ function parseProgressMessage(msg) {
 function _loadLastScan() {
   try {
     const saved = JSON.parse(localStorage.getItem(LAST_SCAN_KEY) || "null");
-    if (!saved || !Array.isArray(saved.summary)) return null;
+    if (!saved || saved.version !== LAST_SCAN_VERSION || !Array.isArray(saved.summary)) return null;
     saved.failed = Array.isArray(saved.failed) ? saved.failed : [];
     return saved;
   } catch {
@@ -380,6 +382,7 @@ function runCheck(skip = 0) {
 
       // Keep this completed run available from the dropdown beside the button.
       lastScan = {
+        version: LAST_SCAN_VERSION,
         finishedAt: new Date().toISOString(),
         durationSeconds: elapsed,
         artistName: scanArtistName,
@@ -451,8 +454,7 @@ function jumpToArtistFromSummary(artistName) {
   if (match) {
     closeCheckPopup();
     closeCheckHistory();
-    selectArtist(String(match.id));
-    if (location.hash !== "#/feed") location.hash = "#/feed";
+    selectArtist(String(match.id), match.name);
   }
 }
 
@@ -462,8 +464,7 @@ function viewNewResults() {
   filterUnseen.checked = true;
   document.getElementById("filter-hidden").checked = false;
   updateResetFiltersBtn();
-  if (location.hash !== "#/feed") location.hash = "#/feed";
-  loadReleases();
+  applyFeedFilterChange();
 }
 
 _updateCheckHistoryBadge();

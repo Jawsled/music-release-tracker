@@ -2,7 +2,21 @@
 const navLinks = document.querySelectorAll(".nav-link");
 const tabContents = document.querySelectorAll(".tab-content");
 
-function navigateTo(route) {
+// Parse the hash into a route plus its query string. Feed filter state lives
+// there (#/feed?artist=…&type=…&unseen=1&hidden=1), so Back/Forward and reloads
+// reproduce exactly what the user was looking at.
+function parseHash() {
+  const hash = location.hash.replace(/^#\/?/, "");
+  const qIdx = hash.indexOf("?");
+  const path = qIdx === -1 ? hash : hash.slice(0, qIdx);
+  const query = qIdx === -1 ? "" : hash.slice(qIdx + 1);
+  return {
+    route: ["feed", "artists"].includes(path) ? path : "feed",
+    params: new URLSearchParams(query),
+  };
+}
+
+function navigateTo(route, params) {
   if (!route) route = "feed";
   tabContents.forEach(c => c.classList.remove("active"));
   navLinks.forEach(l => l.classList.remove("active"));
@@ -10,16 +24,23 @@ function navigateTo(route) {
   if (section) section.classList.add("active");
   const link = document.querySelector(`.nav-link[data-route="${route}"]`);
   if (link) link.classList.add("active");
-  if (route === "feed") loadReleases();
+  if (route === "feed") {
+    // URL params are authoritative: an absent filter means "all", which is how
+    // going Back to #/feed clears a previously selected artist.
+    if (params) applyFeedFiltersFromParams(params);
+    loadReleases();
+  }
   if (route === "artists") loadArtists();
 }
 
 function getRoute() {
-  const hash = location.hash.replace("#/", "").split("?")[0];
-  return ["feed", "artists"].includes(hash) ? hash : "feed";
+  return parseHash().route;
 }
 
-window.addEventListener("hashchange", () => navigateTo(getRoute()));
+window.addEventListener("hashchange", () => {
+  const { route, params } = parseHash();
+  navigateTo(route, params);
+});
 // NOTE: the initial navigateTo(getRoute()) call lives in init.js, which is
 // loaded last. It used to run here, but loadReleases() reads module state
 // (e.g. _releaseRequestSeq, filterUnseen) declared in feed.js, so calling it

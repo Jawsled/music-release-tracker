@@ -915,6 +915,34 @@ def get_releases(
     return [dict(r) for r in rows]
 
 
+def get_visible_release_ids(
+    release_ids: list[int],
+    unseen_only: bool = False,
+) -> set[int]:
+    """Return the subset of release row IDs that are still visible.
+
+    With ``unseen_only``, also require ``notified = 0`` so callers can match
+    the feed's NEW badge exactly. Used after the scan's final dedup pass so
+    summaries only report releases the feed will actually show as new.
+    """
+    ids = [int(i) for i in release_ids if i is not None]
+    if not ids:
+        return set()
+    conn = get_db()
+    visible: set[int] = set()
+    visibility = "is_visible = 1" + (" AND notified = 0" if unseen_only else "")
+    # Stay below SQLite's variable limit for very large scans.
+    for start in range(0, len(ids), 900):
+        chunk = ids[start:start + 900]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id FROM releases WHERE {visibility} AND id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        visible.update(r["id"] for r in rows)
+    return visible
+
+
 def count_releases(
     artist_id: int | None = None,
     release_type: list[str] | None = None,

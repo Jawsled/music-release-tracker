@@ -200,7 +200,7 @@ async def _startup_refresh():
     failed: list[dict] = []
     sem = asyncio.Semaphore(SCAN_CONCURRENCY)
 
-    async def run_one(artist: dict) -> tuple[dict, list[str], bool]:
+    async def run_one(artist: dict) -> tuple[dict, list[tuple[int, str]], bool]:
         async with sem:
             try:
                 return artist, await _fetch_artist_new_titles(artist), True
@@ -210,7 +210,7 @@ async def _startup_refresh():
                 failed.append(artist)
                 return artist, [], False
 
-    async def run_retry(artist: dict) -> tuple[dict, list[str], bool]:
+    async def run_retry(artist: dict) -> tuple[dict, list[tuple[int, str]], bool]:
         try:
             return artist, await _fetch_artist_new_titles(artist), True
         except Exception as e:
@@ -219,18 +219,18 @@ async def _startup_refresh():
             return artist, [], False
 
     for coro in asyncio.as_completed([run_one(a) for a in artists]):
-        artist, titles, ok = await coro
+        artist, rows, ok = await coro
         if not ok:
             continue
-        _add_log("INFO", f"Checked OK - {len(titles)} new release(s)", artist=artist["name"])
-        total_new += len(titles)
+        _add_log("INFO", f"Checked OK - {len(rows)} new release(s)", artist=artist["name"])
+        total_new += len(rows)
     for artist in list(failed):
-        _, titles, ok = await run_retry(artist)
+        _, rows, ok = await run_retry(artist)
         if not ok:
             continue
         failed.remove(artist)
-        _add_log("INFO", f"Checked OK on retry - {len(titles)} new release(s)", artist=artist["name"])
-        total_new += len(titles)
+        _add_log("INFO", f"Checked OK on retry - {len(rows)} new release(s)", artist=artist["name"])
+        total_new += len(rows)
     # Final pass applies manual hide/unhide changes even when this refresh
     # inserted no new rows.
     await _dedupe_releases()
@@ -2025,8 +2025,8 @@ def _titles_match(a: str, b: str) -> bool:
 SCAN_CONCURRENCY = 5
 
 
-async def _check_one_artist(artist: dict) -> tuple[list[str], str]:
-    """Check one artist. Returns (new_titles, "") or ([], error_message).
+async def _check_one_artist(artist: dict) -> tuple[list[tuple[int, str]], str]:
+    """Check one artist. Returns (new_rows, "") or ([], error_message).
 
     Shared by the SSE scan and the startup refresh. A failure is logged
     here; callers decide whether to skip or retry.
@@ -2034,8 +2034,8 @@ async def _check_one_artist(artist: dict) -> tuple[list[str], str]:
     artist_sources = _artist_sources(artist)
     sources_str = ", ".join(s.upper() for s in artist_sources)
     try:
-        titles = await _fetch_artist_new_titles(artist)
-        return titles, ""
+        rows = await _fetch_artist_new_titles(artist)
+        return rows, ""
     except Exception as e:
         error_msg = _error_message(e)
         _add_log("ERROR", f"Failed to fetch releases from {sources_str}, skipping for now",
@@ -2064,12 +2064,12 @@ def _artist_sources(artist: dict) -> list[str]:
     return enabled[:1] if enabled else ["musicbrainz"]
 
 
-async def _fetch_artist_new_titles(artist: dict) -> list[str]:
+async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
     """Fetch releases for one artist from every configured source.
 
-    Returns the titles of newly inserted releases that are still visible
-    after dedup. Raises on API/network failure so callers can decide to
-    skip/retry.
+    Returns ``(row id, title)`` pairs for newly inserted releases that are
+    still visible after dedup. Raises on API/network failure so callers can
+    decide to skip/retry.
 
     All of one artist's writes land in a single transaction (batch()), so a
     mid-artist failure leaves no partial state behind. Every fetched release
@@ -2080,7 +2080,6 @@ async def _fetch_artist_new_titles(artist: dict) -> list[str]:
     has_bc = bool(artist.get("bandcamp_url"))
     has_sc = bool(artist.get("soundcloud_permalink"))
 
-    new_titles = []
     # Rows inserted/refreshed this pass, so the scan summary can drop copies
     # that dedup hid immediately afterwards.
     inserted_rows: list[tuple[int, str]] = []
@@ -2112,7 +2111,6 @@ async def _fetch_artist_new_titles(artist: dict) -> list[str]:
                         return_id=True,
                     )
                     if inserted:
-                        new_titles.append(rel["title"])
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
                         mb_changed = True
@@ -2150,7 +2148,6 @@ async def _fetch_artist_new_titles(artist: dict) -> list[str]:
                         return_id=True,
                     )
                     if inserted:
-                        new_titles.append(rel["title"])
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
                         itunes_changed = True
@@ -2188,7 +2185,6 @@ async def _fetch_artist_new_titles(artist: dict) -> list[str]:
                         return_id=True,
                     )
                     if inserted:
-                        new_titles.append(rel["title"])
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
             elif source == "soundcloud" and has_sc:
@@ -2212,28 +2208,28 @@ async def _fetch_artist_new_titles(artist: dict) -> list[str]:
                         return_id=True,
                     )
                     if inserted:
-                        new_titles.append(rel["title"])
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
 
-    if new_titles:
+    if inserted_rows:
         # Everything fetched above is now registered. Run the shared dedup
         # pass so MB > iTunes > Bandcamp > SoundCloud priority decides what
         # stays visible.
         await _dedupe_releases()
-        if inserted_rows:
-            # Only report rows that are still visible. Duplicates registered
-            # above and hidden by dedup must not look like new releases.
-            visible_ids = {r["id"] for r in db.get_releases(artist_id=artist["id"])}
-            visible_titles: list[str] = []
-            seen_titles: set[str] = set()
-            for row_id, title in inserted_rows:
-                if row_id not in visible_ids or title in seen_titles:
-                    continue
-                seen_titles.add(title)
-                visible_titles.append(title)
-            new_titles = visible_titles
-    return new_titles
+        # Only report rows that are still visible. Duplicates registered
+        # above and hidden by dedup must not look like new releases.
+        visible_ids = db.get_visible_release_ids(
+            [row_id for row_id, _ in inserted_rows], unseen_only=True
+        )
+        seen_titles: set[str] = set()
+        visible_rows: list[tuple[int, str]] = []
+        for row_id, title in inserted_rows:
+            if row_id not in visible_ids or title in seen_titles:
+                continue
+            seen_titles.add(title)
+            visible_rows.append((row_id, title))
+        inserted_rows = visible_rows
+    return inserted_rows
 
 
 def _error_message(e: Exception) -> str:
@@ -2275,12 +2271,14 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
         summary: list[dict] = []
         failed_artists: list[dict] = []
 
-        def record_success(artist: dict, new_titles: list[str]):
-            _add_log("INFO", f"Checked OK - {len(new_titles)} new release(s)", artist=artist["name"])
-            if new_titles:
+        def record_success(artist: dict, new_rows: list[tuple[int, str]]):
+            _add_log("INFO", f"Checked OK - {len(new_rows)} new release(s)", artist=artist["name"])
+            if new_rows:
                 summary.append({
                     "artist": artist["name"],
-                    "new_releases": new_titles,
+                    # Row IDs let the final pass drop anything dedup hid after
+                    # this artist's own pass finished.
+                    "_rows": [[row_id, title] for row_id, title in new_rows],
                 })
 
         # --- Pass 1: everyone, up to SCAN_CONCURRENCY artists at once ---
@@ -2293,15 +2291,15 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
         base = skip  # 0-based offset of pending[0] in artists
         done_idx: set[int] = set()
 
-        async def run_one(offset: int, artist: dict) -> tuple[int, list[str], str]:
+        async def run_one(offset: int, artist: dict) -> tuple[int, list[tuple[int, str]], str]:
             async with sem:
-                new_titles, error_msg = await _check_one_artist(artist)
-                return offset, new_titles, error_msg
+                new_rows, error_msg = await _check_one_artist(artist)
+                return offset, new_rows, error_msg
 
         tasks = [asyncio.create_task(run_one(n, a)) for n, a in enumerate(pending)]
         try:
             for coro in asyncio.as_completed(tasks):
-                offset, new_titles, error_msg = await coro
+                offset, new_rows, error_msg = await coro
                 artist = pending[offset]
                 done_idx.add(offset)
                 completed = len(done_idx)
@@ -2314,7 +2312,7 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
                     # Non-fatal: tell the UI about it but keep scanning
                     yield _sse({"type": "warning", "message": f"Skipped {error_msg}"})
                 else:
-                    record_success(artist, new_titles)
+                    record_success(artist, new_rows)
                 yield _sse({
                     "type": "progress",
                     "message": f"artist {completed} of {total}: {artist['name']} checked",
@@ -2343,16 +2341,33 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
                 "total": total,
             })
             for artist in list(failed_artists):
-                new_titles, error_msg = await _check_one_artist(artist)
+                new_rows, error_msg = await _check_one_artist(artist)
                 if error_msg:
                     yield _sse({"type": "warning", "message": f"Skipped again {error_msg}"})
                     continue  # stays in failed_artists
                 failed_artists.remove(artist)
-                record_success(artist, new_titles)
+                record_success(artist, new_rows)
 
         # Final pass applies manual hide/unhide changes even when this scan
         # inserted no new rows.
         await _dedupe_releases()
+
+        # Dedup can hide rows after an artist was already recorded in the
+        # summary. Rebuild it from still-visible row IDs so the popup, the
+        # last-scan dropdown and the unseen badge all report the same releases.
+        all_row_ids = [row_id for entry in summary for row_id, _ in entry["_rows"]]
+        visible_ids = db.get_visible_release_ids(all_row_ids, unseen_only=True)
+        filtered_summary = []
+        for entry in summary:
+            seen_titles: set[str] = set()
+            titles: list[str] = []
+            for row_id, title in entry["_rows"]:
+                if row_id in visible_ids and title not in seen_titles:
+                    seen_titles.add(title)
+                    titles.append(title)
+            if titles:
+                filtered_summary.append({"artist": entry["artist"], "new_releases": titles})
+        summary = filtered_summary
 
         failed_names = [a["name"] for a in failed_artists]
         total_new = sum(len(s["new_releases"]) for s in summary)

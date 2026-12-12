@@ -10,12 +10,17 @@ const artistDropdownList = document.getElementById("artist-dropdown-list");
 const artistFilterSearch = document.getElementById("artist-filter-search");
 const filterArtistBtn = document.getElementById("filter-artist-btn");
 
-filterUnseen.addEventListener("change", () => { updateResetFiltersBtn(); loadReleases(); });
+filterUnseen.addEventListener("change", () => {
+  updateResetFiltersBtn();
+  applyFeedFilterChange();
+});
 
 // --- Feed filter persistence ---
 // Filters survive a reload (same localStorage pattern as the search-source and
 // chime preferences). State is written from loadReleases(), the single funnel
 // every filter change goes through, and restored once before the first load.
+// The URL is the live source of truth (see applyFeedFiltersFromParams); it is
+// synced on every filter change so browser Back/Forward walks the history.
 const FEED_FILTERS_KEY = "mrt_feed_filters";
 
 function saveFeedFilters() {
@@ -39,6 +44,7 @@ function saveFeedFilters() {
       hidden: !!(hiddenEl && hiddenEl.checked),
     }));
   } catch { /* storage unavailable — filters just won't persist */ }
+  _syncFeedNavLink();
 }
 
 function restoreFeedFilters() {
@@ -58,6 +64,7 @@ function restoreFeedFilters() {
     activeArtistFilterId = String(saved.artistId);
     filterArtistBtn.textContent = saved.artistName || "All Artists";
     filterArtistBtn.title = saved.artistName || "";
+    filterArtistBtn.dataset.artistId = activeArtistFilterId;
   }
 
   document.querySelectorAll(".type-chips .chip").forEach(c => {
@@ -65,6 +72,89 @@ function restoreFeedFilters() {
     c.classList.toggle("active", on);
     c.setAttribute("aria-pressed", on ? "true" : "false");
   });
+  _syncFeedNavLink();
+}
+
+// --- Feed filters <-> URL ---
+// The current filter state as a hash, e.g. "#/feed?artist=5&type=Album&unseen=1".
+// Default values are omitted so the plain feed stays at "#/feed".
+function feedFilterHash() {
+  const params = new URLSearchParams();
+  if (activeArtistFilterId) params.set("artist", activeArtistFilterId);
+  if (activeTypeFilters.length > 0 && activeTypeFilters.length < ALL_RELEASE_TYPES.length) {
+    params.set("type", activeTypeFilters.join(","));
+  }
+  if (filterUnseen.checked) params.set("unseen", "1");
+  const hiddenEl = document.getElementById("filter-hidden");
+  if (hiddenEl && hiddenEl.checked) params.set("hidden", "1");
+  const qs = params.toString();
+  return `#/feed${qs ? `?${qs}` : ""}`;
+}
+
+// Keep the Feed tab link pointing at the active filter state, so switching tabs
+// and coming back does not silently drop the filters.
+function _syncFeedNavLink() {
+  const link = document.querySelector('.nav-link[data-route="feed"]');
+  if (link) link.setAttribute("href", feedFilterHash());
+}
+
+// Apply filter state carried by the URL. Called by the router on load and on
+// every hashchange, so browser Back/Forward restores the same filters.
+function applyFeedFiltersFromParams(params) {
+  const nextArtistId = params.get("artist") || "";
+  if (nextArtistId !== activeArtistFilterId) {
+    filterArtistBtn.dataset.artistId = "";
+  }
+  activeArtistFilterId = nextArtistId;
+
+  const typeParam = params.get("type");
+  activeTypeFilters = typeParam
+    ? typeParam.split(",").filter(t => ALL_RELEASE_TYPES.includes(t))
+    : [...ALL_RELEASE_TYPES];
+
+  filterUnseen.checked = params.get("unseen") === "1";
+  const hiddenEl = document.getElementById("filter-hidden");
+  if (hiddenEl) hiddenEl.checked = params.get("hidden") === "1";
+
+  document.querySelectorAll(".type-chips .chip").forEach(c => {
+    const on = activeTypeFilters.includes(c.dataset.type);
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+
+  if (!activeArtistFilterId) {
+    filterArtistBtn.textContent = "All Artists";
+    filterArtistBtn.title = "";
+  } else {
+    const name = _getArtistName(activeArtistFilterId);
+    if (name) {
+      filterArtistBtn.textContent = name;
+      filterArtistBtn.title = name;
+    } else if (filterArtistBtn.dataset.artistId !== activeArtistFilterId) {
+      // Name unknown yet (cache still loading); _refreshArtistsCache fixes it.
+      filterArtistBtn.textContent = "All Artists";
+      filterArtistBtn.title = "";
+    }
+  }
+  filterArtistBtn.dataset.artistId = activeArtistFilterId;
+
+  _updateCheckBtn();
+  updateResetFiltersBtn();
+}
+
+// Push the current filter state to the URL after a user action. When the feed
+// is visible this adds a history entry; the resulting hashchange re-applies the
+// filters and reloads. Called by every control that changes a filter.
+function applyFeedFilterChange({ navigate = true } = {}) {
+  const hash = feedFilterHash();
+  const onFeed = parseHash().route === "feed";
+  _syncFeedNavLink();
+  if (!onFeed && !navigate) return;
+  if (location.hash !== hash) {
+    location.hash = hash;
+  } else if (onFeed) {
+    loadReleases();
+  }
 }
 
 // --- Artist Dropdown Logic ---
@@ -99,13 +189,17 @@ async function _refreshArtistsCache() {
       if (match) {
         filterArtistBtn.textContent = match.name;
         filterArtistBtn.title = match.name;
+        filterArtistBtn.dataset.artistId = activeArtistFilterId;
       } else if (_artistsCache.length) {
         activeArtistFilterId = "";
+        filterArtistBtn.dataset.artistId = "";
         filterArtistBtn.textContent = "All Artists";
         filterArtistBtn.title = "";
         updateResetFiltersBtn();
         saveFeedFilters();
-        loadReleases();   // the stale filter was hiding the real feed
+        // The stale filter was hiding the real feed; sync the URL without
+        // yanking the user off the Artists tab if that is where they are.
+        applyFeedFilterChange({ navigate: false });
       }
     }
     _updateCheckBtn();
@@ -156,13 +250,13 @@ function resetRowData() {
 }
 
 const ACTIONS = {
-  "select-artist": el => selectArtist(el.dataset.id),
+  "select-artist": el => selectArtist(el.dataset.id, el.dataset.name),
   "select-tracked-artist": el => selectTrackedArtist(el.dataset.id),
   "goto-artists": () => { location.hash = "#/artists"; },
   "show-all-releases": () => {
     filterUnseen.checked = false;
     updateResetFiltersBtn();
-    loadReleases();
+    applyFeedFilterChange();
   },
   "jump-to-today": () => _jumpToToday(),
   "reset-filters": () => resetFilters(),
@@ -230,7 +324,7 @@ const ACTIONS = {
 // Change/input handlers for static controls (checkboxes, text inputs).
 const CHANGE_ACTIONS = {
   "save-settings": () => saveSettings(true),
-  "load-releases": () => loadReleases(),
+  "load-releases": () => applyFeedFilterChange(),
   "update-search-sources": () => updateSearchSources(),
 };
 const INPUT_ACTIONS = {
@@ -411,20 +505,24 @@ function filterArtistList() {
   _filterDebounce = setTimeout(renderArtistDropdown, 150);
 }
 
-function selectArtist(id) {
+function selectArtist(id, name) {
   activeArtistFilterId = id ? String(id) : "";
+  filterArtistBtn.dataset.artistId = activeArtistFilterId;
 
   if (!activeArtistFilterId) {
     filterArtistBtn.textContent = "All Artists";
+    filterArtistBtn.title = "";
   } else {
-    const name = _getArtistName(activeArtistFilterId);
-    filterArtistBtn.textContent = name || "All Artists";
-    filterArtistBtn.title = name || "";
+    // `name` comes from the clicked control (e.g. a release card) and covers
+    // artists that are not in the tracked-artists cache.
+    const resolved = _getArtistName(activeArtistFilterId) || name || "";
+    filterArtistBtn.textContent = resolved || "All Artists";
+    filterArtistBtn.title = resolved;
   }
   _updateCheckBtn();
   updateResetFiltersBtn();
   closeArtistDropdown();
-  loadReleases();
+  applyFeedFilterChange();
 }
 
 // --- Tracked Artists Dropdown Logic (Artists tab; filters the artist list) ---
@@ -588,7 +686,7 @@ function toggleType(chipEl) {
     chipEl.setAttribute("aria-pressed", "false");
   }
   updateResetFiltersBtn();
-  loadReleases();
+  applyFeedFilterChange();
 }
 
 function updateResetFiltersBtn() {
@@ -600,6 +698,7 @@ function updateResetFiltersBtn() {
 
 function resetFilters() {
   activeArtistFilterId = "";
+  filterArtistBtn.dataset.artistId = "";
   filterArtistBtn.textContent = "All Artists";
   filterArtistBtn.title = "";
   activeTypeFilters = ["Album", "EP", "Single", "Other"];
@@ -608,7 +707,7 @@ function resetFilters() {
   document.getElementById("filter-hidden").checked = false;
   _updateCheckBtn();
   updateResetFiltersBtn();
-  loadReleases();
+  applyFeedFilterChange();
 }
 
 // --- Feed paging state ---
@@ -1052,8 +1151,10 @@ function renderReleaseCard(r) {
   const openTag = expandable
     ? `<div class="release-card"${dataAttrs({ action: "toggle-tracklist" })} tabindex="0" role="button" aria-expanded="false">`
     : `<div class="release-card static">`;
-  const artistLink = r.artist_mbid
-    ? `<a href="https://musicbrainz.org/artist/${esc(r.artist_mbid)}" target="_blank" rel="noopener">${esc(r.artist_name)}</a>`
+  // Clicking the artist applies the feed's artist filter (instead of leaving
+  // the app for MusicBrainz); the filter is encoded in the URL so Back works.
+  const artistLink = r.artist_id
+    ? `<button type="button" class="release-artist-filter"${dataAttrs({ action: "select-artist", id: r.artist_id, name: r.artist_name })} title="Show only releases by ${esc(r.artist_name)}">${esc(r.artist_name)}</button>`
     : esc(r.artist_name);
 
   // Determine source icon and view URL

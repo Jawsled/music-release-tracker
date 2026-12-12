@@ -481,10 +481,10 @@ async function addArtist(artist, btn) {
     showToast(`“${artist.name}” is already tracked`);
   } else if (lastStatus === "linked" && !failedSources) {
     btn.textContent = `Linked (${totalReleases} releases)`;
-    showToast(`Linked “${artist.name}” — ${totalReleases} releases`, "View feed", () => { location.hash = "#/feed"; });
+    showToast(`Linked “${artist.name}” — ${totalReleases} releases`, "View feed", () => applyFeedFilterChange());
   } else if (!failedSources) {
     btn.textContent = `Added (${totalReleases} releases)`;
-    showToast(`Added “${artist.name}” — ${totalReleases} releases`, "View feed", () => { location.hash = "#/feed"; });
+    showToast(`Added “${artist.name}” — ${totalReleases} releases`, "View feed", () => applyFeedFilterChange());
   } else {
     btn.textContent = `Partial (${totalReleases} releases) — retry`;
     btn.disabled = false;
@@ -753,9 +753,11 @@ function checkSingleArtist(id) {
   document.querySelectorAll('.artist-dropdown:not(.hidden)').forEach(d => d.classList.add('hidden'));
   const a = (_artistsCache || []).find(x => String(x.id) === String(id));
   activeArtistFilterId = String(id);
+  filterArtistBtn.dataset.artistId = activeArtistFilterId;
   filterArtistBtn.textContent = a ? a.name : "All Artists";
+  filterArtistBtn.title = a ? a.name : "";
   updateResetFiltersBtn();
-  if (location.hash !== "#/feed") location.hash = "#/feed";
+  applyFeedFilterChange();   // updates the URL and navigates to the feed
   openCheckPopup();
 }
 

@@ -152,6 +152,10 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .release-artist { color: var(--text-label); font-size: 0.9rem; margin-top: 0.15rem; word-break: break-word; }
 .release-artist a { color: inherit; text-decoration: none; transition: color 0.2s; }
 .release-artist a:hover { color: var(--text); }
+/* Artist name doubles as the "show only this artist" filter */
+.release-artist-filter { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; border-radius: 3px; transition: color 0.2s; }
+.release-artist-filter:hover { color: var(--text); text-decoration: underline; }
+.release-artist-filter:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Plain text link in release actions */
 .release-actions a { color: var(--text-dim); text-decoration: none; font-size: 0.82rem; transition: color 0.2s; }

@@ -418,7 +418,7 @@ async function runDedup() {
     if (restored) detail += ` · restored ${restored}`;
     status.textContent = detail;
     status.className = "settings-status success";
-    showToast(`Dedup: ${detail}`, hidden ? "View feed" : null, hidden ? () => { location.hash = "#/feed"; loadReleases(); } : null);
+    showToast(`Dedup: ${detail}`, hidden ? "View feed" : null, hidden ? () => applyFeedFilterChange() : null);
     loadReleases();
     setTimeout(() => { status.textContent = ""; status.className = "settings-status"; }, 3000);
   } catch (err) {
