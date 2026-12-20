@@ -11,7 +11,32 @@ const pauseBtn = document.getElementById("pause-btn");
 const checkHistoryBtn = document.getElementById("check-history-btn");
 const checkHistoryDropdown = document.getElementById("check-history-dropdown");
 const checkHistoryBadge = document.getElementById("check-history-badge");
+const globalScanIndicator = document.getElementById("global-scan-indicator");
+const globalScanLabel = document.getElementById("global-scan-label");
 let lastSummary = [];
+
+// Header indicator visible from any tab while a check is running or paused.
+function _updateGlobalScanIndicator(text) {
+  if (!globalScanIndicator) return;
+  if (!scanRunning) {
+    globalScanIndicator.classList.add("hidden");
+    return;
+  }
+  globalScanIndicator.classList.remove("hidden");
+  if (globalScanLabel) globalScanLabel.textContent = text || (scanPaused ? "Paused" : "Checking…");
+  globalScanIndicator.title = scanPaused
+    ? "Check paused — click to show progress"
+    : "Show check progress";
+}
+
+// Clicking the header indicator jumps to the feed and opens the check popup.
+function showScanProgress() {
+  if (parseHash().route !== "feed") {
+    const hash = typeof feedFilterHash === "function" ? feedFilterHash() : "#/feed";
+    if (location.hash !== hash) location.hash = hash;
+  }
+  window.setTimeout(() => openCheckPopup(), 80);
+}
 
 // Last completed scan, kept across reloads so its results stay available from
 // the dropdown beside the check button.
@@ -230,6 +255,7 @@ window.togglePauseCheck = function () {
     pauseBtn.textContent = "▶ Resume";
     pauseBtn.classList.add("resuming");
     popupTitle.textContent = `Paused at artist ${currentSkip}`;
+    _updateGlobalScanIndicator("Paused");
   } else if (scanPaused) {
     // RESUME — reconnect with skip param to continue where we left off
     scanPaused = false;
@@ -246,6 +272,7 @@ function runCheck(skip = 0) {
   scanRunning = true;
   currentSkip = skip;
   scanStartTime = Date.now();
+  _updateGlobalScanIndicator("Checking…");
   // Snapshot filter at scan start so mid-scan filter changes don't corrupt resume
   scanArtistFilter = activeArtistFilterId || "";
   scanArtistName = scanArtistFilter ? (_getArtistName(scanArtistFilter) || "") : "";
@@ -299,6 +326,7 @@ function runCheck(skip = 0) {
 
         // Live percentage on button too
         checkBtn.textContent = `${pct}%`;
+        _updateGlobalScanIndicator(`Checking ${pct}%`);
         const elapsed = Math.round((Date.now() - scanStartTime) / 1000);
         popupTitle.textContent = `Checking… ${pct}% · ${elapsed}s`;
       }
@@ -321,6 +349,7 @@ function runCheck(skip = 0) {
       activeSource = null;
       pauseBtn.classList.add("hidden");
       _updateCheckBtn();
+      _updateGlobalScanIndicator();
       checkProgressText.textContent = data.message;
       checkProgressText.className = "check-progress-text error";
     } else if (data.type === "done") {
@@ -328,6 +357,7 @@ function runCheck(skip = 0) {
       source.close();
       activeSource = null;
       pauseBtn.classList.add("hidden");
+      _updateGlobalScanIndicator();
       playChime();
 
       // Merge partial results from this run with earlier runs
@@ -352,6 +382,7 @@ function runCheck(skip = 0) {
       const failedNames = Array.isArray(data.failed) ? data.failed : [];
       lastFailed = failedNames;
       const failedCount = failedNames.length;
+      _notifyScanDone(totalNew, failedCount);
       const elapsed = Math.round((Date.now() - scanStartTime) / 1000);
       checkProgressText.textContent =
         `Done in ${elapsed}s — ${totalNew} new release(s).` +
@@ -408,6 +439,7 @@ function runCheck(skip = 0) {
       activeSource = null;
       pauseBtn.classList.add("hidden");
       _updateCheckBtn();
+      _updateGlobalScanIndicator();
       popupTitle.textContent = "Error";
       checkProgressText.textContent = "Connection lost.";
       checkProgressText.className = "check-progress-text error";
@@ -428,6 +460,79 @@ soundToggle.addEventListener("change", () => {
   soundEnabled = soundToggle.checked;
   localStorage.setItem("mrt_sound_enabled", soundEnabled ? "1" : "0");
 });
+
+// --- Desktop alerts on completion ---
+// Opt-in (browser permission required). Only fires while the tab is hidden so
+// the in-page popup remains the primary feedback when the app is visible.
+const notifyToggle = document.getElementById("notify-enabled");
+let notifyEnabled = localStorage.getItem("mrt_notify_enabled") === "1";
+
+function _syncNotifyToggle() {
+  if (!notifyToggle) return;
+  if (!("Notification" in window)) {
+    notifyToggle.disabled = true;
+    notifyToggle.checked = false;
+    const label = notifyToggle.closest("label");
+    if (label) label.title = "Desktop alerts aren't supported by this browser";
+    return;
+  }
+  notifyToggle.checked = notifyEnabled && Notification.permission === "granted";
+}
+
+function _notifyScanDone(totalNew, failedCount) {
+  if (!notifyEnabled || !("Notification" in window) || Notification.permission !== "granted") return;
+  if (!document.hidden) return;
+  const title = totalNew > 0
+    ? `${totalNew} new release${totalNew === 1 ? "" : "s"} found`
+    : "Check complete";
+  const body = failedCount > 0
+    ? `${failedCount} artist${failedCount === 1 ? "" : "s"} couldn't be checked.`
+    : totalNew > 0
+      ? "Click to view them in the feed."
+      : "No new releases found.";
+  try {
+    const note = new Notification("Music Release Tracker", { body, tag: "mrt-scan-complete" });
+    note.onclick = () => {
+      window.focus();
+      note.close();
+      if (totalNew > 0) viewNewResults();
+    };
+  } catch { /* notification construction can fail on some platforms */ }
+}
+
+if (notifyToggle) {
+  _syncNotifyToggle();
+  notifyToggle.addEventListener("change", async () => {
+    if (!notifyToggle.checked) {
+      notifyEnabled = false;
+      localStorage.setItem("mrt_notify_enabled", "0");
+      return;
+    }
+    if (!("Notification" in window)) {
+      notifyToggle.checked = false;
+      showToast("Desktop alerts aren't supported by this browser");
+      return;
+    }
+    let permission = Notification.permission;
+    if (permission === "default") {
+      try { permission = await Notification.requestPermission(); }
+      catch { permission = "denied"; }
+    }
+    if (permission === "granted") {
+      notifyEnabled = true;
+      localStorage.setItem("mrt_notify_enabled", "1");
+      showToast("Desktop alerts enabled");
+    } else {
+      notifyEnabled = false;
+      notifyToggle.checked = false;
+      localStorage.setItem("mrt_notify_enabled", "0");
+      showToast("Notifications are blocked — allow them in your browser's site settings");
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) _syncNotifyToggle();
+  });
+}
 
 function playChime() {
   if (!soundEnabled) return;
@@ -463,6 +568,11 @@ function viewNewResults() {
   closeCheckHistory();
   filterUnseen.checked = true;
   document.getElementById("filter-hidden").checked = false;
+  // Search/date filters could hide the newly found releases; clear them so
+  // "View new" always lands on something useful. Artist/type stay selected.
+  activeFeedQuery = "";
+  activeWhenFilter = "";
+  _syncFeedControls(true);
   updateResetFiltersBtn();
   applyFeedFilterChange();
 }

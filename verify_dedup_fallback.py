@@ -151,7 +151,8 @@ check("revert: primary list served", len(data.get("tracks", [])) == 16,
       f"got {len(data.get('tracks', []))}")
 
 # Fresh TTL re-reads MB within a day, so the stale 3-track window is bounded.
-check("fresh release uses 1d TTL", cache.tracks_ttl("2026-11-11") == cache.TTL_TRACKS_FRESH)
+check("fresh release uses 1d TTL",
+      cache.tracks_ttl((today - timedelta(days=10)).isoformat()) == cache.TTL_TRACKS_FRESH)
 
 # ---------- 5. edition missing a primary track is NOT hijacked ----------
 mb2_id = mk_release("musicbrainz", "Deluxe Case", "Album", "2026-11-01", mbid="rg-deluxe")

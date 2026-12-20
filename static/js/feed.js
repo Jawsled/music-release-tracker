@@ -2,6 +2,9 @@
 const ALL_RELEASE_TYPES = ["Album", "EP", "Single", "Other"];
 let activeArtistFilterId = "";   // selected artist ID (empty = all)
 let activeTypeFilters = [...ALL_RELEASE_TYPES];  // multi-select release types (empty = all)
+let activeFeedQuery = "";        // free-text search (title or artist)
+let activeWhenFilter = "";       // "" | "upcoming" | "month"
+let activeSort = "date";         // "date" | "recent" | "artist"
 const filterUnseen = document.getElementById("filter-unseen");
 const releaseList = document.getElementById("release-list");
 const unseenBadge = document.getElementById("unseen-badge");
@@ -9,11 +12,41 @@ const artistDropdownMenu = document.getElementById("artist-dropdown-menu");
 const artistDropdownList = document.getElementById("artist-dropdown-list");
 const artistFilterSearch = document.getElementById("artist-filter-search");
 const filterArtistBtn = document.getElementById("filter-artist-btn");
+const feedSearchInput = document.getElementById("feed-search-input");
+const feedSearchClear = document.getElementById("feed-search-clear");
+const feedSortSelect = document.getElementById("feed-sort");
 
 filterUnseen.addEventListener("change", () => {
   updateResetFiltersBtn();
   applyFeedFilterChange();
 });
+
+let _feedSearchDebounce = null;
+if (feedSearchInput) {
+  feedSearchInput.addEventListener("input", () => {
+    activeFeedQuery = feedSearchInput.value.trim();
+    if (feedSearchClear) feedSearchClear.classList.toggle("hidden", !feedSearchInput.value);
+    updateResetFiltersBtn();
+    clearTimeout(_feedSearchDebounce);
+    _feedSearchDebounce = setTimeout(() => applyFeedFilterChange(), 250);
+  });
+  feedSearchInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      clearTimeout(_feedSearchDebounce);
+      applyFeedFilterChange();
+    }
+  });
+}
+if (feedSortSelect) {
+  feedSortSelect.addEventListener("change", () => {
+    activeSort = ["date", "recent", "artist"].includes(feedSortSelect.value)
+      ? feedSortSelect.value
+      : "date";
+    updateResetFiltersBtn();
+    applyFeedFilterChange();
+  });
+}
 
 // --- Feed filter persistence ---
 // Filters survive a reload (same localStorage pattern as the search-source and
@@ -42,9 +75,13 @@ function saveFeedFilters() {
       types: activeTypeFilters,
       unseen: !!filterUnseen.checked,
       hidden: !!(hiddenEl && hiddenEl.checked),
+      q: activeFeedQuery,
+      when: activeWhenFilter,
+      sort: activeSort,
     }));
-  } catch { /* storage unavailable — filters just won't persist */ }
+  } catch { /* storage unavailable - filters just won't persist */ }
   _syncFeedNavLink();
+  _updateCalendarLink();
 }
 
 function restoreFeedFilters() {
@@ -54,11 +91,14 @@ function restoreFeedFilters() {
   if (!saved || typeof saved !== "object") return;
 
   if (Array.isArray(saved.types)) {
-    activeTypeFilters = saved.types.filter(t => ALL_RELEASE_TYPES.includes(t));
+    activeTypeFilters = [...new Set(saved.types.filter(t => ALL_RELEASE_TYPES.includes(t)))];
   }
   const hiddenEl = document.getElementById("filter-hidden");
   if (hiddenEl) hiddenEl.checked = !!saved.hidden;
   filterUnseen.checked = !!saved.unseen;
+  activeFeedQuery = typeof saved.q === "string" ? saved.q.slice(0, 120) : "";
+  activeWhenFilter = saved.when === "upcoming" || saved.when === "month" ? saved.when : "";
+  activeSort = ["date", "recent", "artist"].includes(saved.sort) ? saved.sort : "date";
 
   if (saved.artistId) {
     activeArtistFilterId = String(saved.artistId);
@@ -72,6 +112,7 @@ function restoreFeedFilters() {
     c.classList.toggle("active", on);
     c.setAttribute("aria-pressed", on ? "true" : "false");
   });
+  _syncFeedControls(true);
   _syncFeedNavLink();
 }
 
@@ -87,6 +128,9 @@ function feedFilterHash() {
   if (filterUnseen.checked) params.set("unseen", "1");
   const hiddenEl = document.getElementById("filter-hidden");
   if (hiddenEl && hiddenEl.checked) params.set("hidden", "1");
+  if (activeFeedQuery) params.set("q", activeFeedQuery);
+  if (activeWhenFilter) params.set("when", activeWhenFilter);
+  if (activeSort !== "date") params.set("sort", activeSort);
   const qs = params.toString();
   return `#/feed${qs ? `?${qs}` : ""}`;
 }
@@ -109,12 +153,18 @@ function applyFeedFiltersFromParams(params) {
 
   const typeParam = params.get("type");
   activeTypeFilters = typeParam
-    ? typeParam.split(",").filter(t => ALL_RELEASE_TYPES.includes(t))
+    ? [...new Set(typeParam.split(",").filter(t => ALL_RELEASE_TYPES.includes(t)))]
     : [...ALL_RELEASE_TYPES];
 
   filterUnseen.checked = params.get("unseen") === "1";
   const hiddenEl = document.getElementById("filter-hidden");
   if (hiddenEl) hiddenEl.checked = params.get("hidden") === "1";
+  activeFeedQuery = (params.get("q") || "").trim().slice(0, 120);
+  const whenParam = params.get("when");
+  activeWhenFilter = whenParam === "upcoming" || whenParam === "month" ? whenParam : "";
+  const sortParam = params.get("sort");
+  activeSort = ["date", "recent", "artist"].includes(sortParam) ? sortParam : "date";
+  _syncFeedControls(false);
 
   document.querySelectorAll(".type-chips .chip").forEach(c => {
     const on = activeTypeFilters.includes(c.dataset.type);
@@ -142,10 +192,33 @@ function applyFeedFiltersFromParams(params) {
   updateResetFiltersBtn();
 }
 
+// Keep the search input, chips, sort select and calendar link in sync with
+// filter state (whether it came from the URL, saved filters or a reset).
+function _syncFeedControls(forceSearch = false) {
+  if (feedSearchInput && (forceSearch || document.activeElement !== feedSearchInput || feedSearchInput.value.trim() !== activeFeedQuery)) {
+    feedSearchInput.value = activeFeedQuery;
+  }
+  if (feedSearchClear) {
+    feedSearchClear.classList.toggle("hidden", !(feedSearchInput && feedSearchInput.value));
+  }
+  if (feedSortSelect) feedSortSelect.value = activeSort;
+  document.querySelectorAll(".date-chips .chip").forEach(c => {
+    const on = c.dataset.when === activeWhenFilter;
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  _updateCalendarLink();
+}
+
 // Push the current filter state to the URL after a user action. When the feed
 // is visible this adds a history entry; the resulting hashchange re-applies the
 // filters and reloads. Called by every control that changes a filter.
 function applyFeedFilterChange({ navigate = true } = {}) {
+  // Any immediate control change supersedes a pending debounced search.
+  if (_feedSearchDebounce) {
+    clearTimeout(_feedSearchDebounce);
+    _feedSearchDebounce = null;
+  }
   const hash = feedFilterHash();
   const onFeed = parseHash().route === "feed";
   _syncFeedNavLink();
@@ -260,6 +333,10 @@ const ACTIONS = {
   },
   "jump-to-today": () => _jumpToToday(),
   "reset-filters": () => resetFilters(),
+  "toggle-when": el => toggleWhen(el),
+  "clear-feed-search": () => clearFeedSearch(),
+  "retry-load-releases": () => loadReleases(),
+  "show-scan-progress": () => showScanProgress(),
   "toggle-tracklist": el => toggleTracklist(el),
   "toggle-streaming": el => toggleStreaming(el),
   "open-artwork-download": el => openArtworkDownload(el),
@@ -423,7 +500,7 @@ function toggleArtistDropdown() {
     filterArtistBtn.setAttribute("aria-expanded", "true");
     artistFilterSearch.value = "";
     artistFilterSearch.focus();
-    filterArtistBtn.style.borderColor = "#8c8c8c";
+    filterArtistBtn.style.borderColor = "var(--accent)";
   } else {
     closeArtistDropdown();
   }
@@ -448,7 +525,7 @@ document.addEventListener("keydown", e => {
     if (!artistDropdownMenu.classList.contains("hidden")) closeArtistDropdown();
     if (typeof trackedDropdownMenu !== "undefined" && trackedDropdownMenu && !trackedDropdownMenu.classList.contains("hidden")) closeTrackedDropdown();
     if (typeof linkSourceModal !== "undefined" && !linkSourceModal.classList.contains("hidden")) closeLinkSourceModal();
-    if (!checkPopup.classList.contains("hidden") && !scanRunning) closeCheckPopup();
+    if (!checkPopup.classList.contains("hidden")) closeCheckPopup();
     if (!logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden")) closeSidePanels();
     const srcMenu = document.getElementById("search-source-menu");
     if (srcMenu && !srcMenu.classList.contains("hidden")) closeSearchSourceMenu();
@@ -560,7 +637,7 @@ function toggleTrackedDropdown() {
     filterTrackedBtn.setAttribute("aria-expanded", "true");
     trackedFilterSearch.value = "";
     trackedFilterSearch.focus();
-    filterTrackedBtn.style.borderColor = "#8c8c8c";
+    filterTrackedBtn.style.borderColor = "var(--accent)";
   } else {
     closeTrackedDropdown();
   }
@@ -689,10 +766,40 @@ function toggleType(chipEl) {
   applyFeedFilterChange();
 }
 
+function toggleWhen(chipEl) {
+  const value = chipEl.dataset.when;
+  if (value !== "upcoming" && value !== "month") return;
+  activeWhenFilter = activeWhenFilter === value ? "" : value;
+  document.querySelectorAll(".date-chips .chip").forEach(c => {
+    const on = c.dataset.when === activeWhenFilter;
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  updateResetFiltersBtn();
+  applyFeedFilterChange();
+}
+
+function clearFeedSearch() {
+  activeFeedQuery = "";
+  if (feedSearchInput) {
+    feedSearchInput.value = "";
+    feedSearchInput.focus();
+  }
+  if (feedSearchClear) feedSearchClear.classList.add("hidden");
+  updateResetFiltersBtn();
+  applyFeedFilterChange();
+}
+
 function updateResetFiltersBtn() {
   const btn = document.getElementById("reset-filters-btn");
   if (!btn) return;
-  const isDefault = !activeArtistFilterId && activeTypeFilters.length === 4 && !filterUnseen.checked && !document.getElementById("filter-hidden").checked;
+  const isDefault = !activeArtistFilterId
+    && activeTypeFilters.length === ALL_RELEASE_TYPES.length
+    && !activeFeedQuery
+    && !activeWhenFilter
+    && activeSort === "date"
+    && !filterUnseen.checked
+    && !document.getElementById("filter-hidden").checked;
   btn.classList.toggle("hidden", isDefault);
 }
 
@@ -701,10 +808,14 @@ function resetFilters() {
   filterArtistBtn.dataset.artistId = "";
   filterArtistBtn.textContent = "All Artists";
   filterArtistBtn.title = "";
-  activeTypeFilters = ["Album", "EP", "Single", "Other"];
+  activeTypeFilters = [...ALL_RELEASE_TYPES];
   document.querySelectorAll(".type-chips .chip").forEach(c => { c.classList.add("active"); c.setAttribute("aria-pressed", "true"); });
   filterUnseen.checked = false;
   document.getElementById("filter-hidden").checked = false;
+  activeFeedQuery = "";
+  activeWhenFilter = "";
+  activeSort = "date";
+  _syncFeedControls(true);
   _updateCheckBtn();
   updateResetFiltersBtn();
   applyFeedFilterChange();
@@ -730,7 +841,26 @@ function _releaseFilterParams() {
   }
   if (filterUnseen.checked) params.set("unseen_only", "true");
   if (document.getElementById("filter-hidden").checked) params.set("hidden_only", "true");
+  if (activeFeedQuery) params.set("q", activeFeedQuery);
+  if (activeWhenFilter) params.set("when", activeWhenFilter);
+  if (activeSort !== "date") params.set("sort", activeSort);
   return params;
+}
+
+function _updateCalendarLink() {
+  const link = document.getElementById("calendar-export-link");
+  if (!link) return;
+  const params = new URLSearchParams();
+  if (activeArtistFilterId) params.set("artist_id", activeArtistFilterId);
+  if (activeTypeFilters.length > 0 && activeTypeFilters.length < ALL_RELEASE_TYPES.length) {
+    params.set("type", activeTypeFilters.join(","));
+  }
+  if (activeFeedQuery) params.set("q", activeFeedQuery);
+  const qs = params.toString();
+  link.href = `/api/calendar.ics${qs ? `?${qs}` : ""}`;
+  link.title = qs
+    ? "Download upcoming releases matching the current artist, type and search filters as an .ics calendar file"
+    : "Download all upcoming releases as an .ics calendar file";
 }
 
 function _releaseEmptyStateHTML() {
@@ -738,23 +868,32 @@ function _releaseEmptyStateHTML() {
   if (totalArtists === 0) {
     return `<div class="empty-wrap"><h3>No releases yet</h3><p>Add artists to start tracking.</p><button class="check-btn"${dataAttrs({ action: "goto-artists" })}>Find artists</button></div>`;
   }
-  if (filterUnseen.checked) {
-    return `<div class="empty-wrap"><h3>You're all caught up</h3><p>No new releases match your filters.</p><button class="link-btn"${dataAttrs({ action: "show-all-releases" })}>Show all releases</button></div>`;
+  if (activeFeedQuery) {
+    return `<div class="empty-wrap"><h3>No matches</h3><p>No releases match “${esc(activeFeedQuery)}” with the current filters.</p><button class="link-btn"${dataAttrs({ action: "clear-feed-search" })}>Clear search</button></div>`;
   }
-  if (activeArtistFilterId || activeTypeFilters.length < 4) {
+  if (filterUnseen.checked) {
+    return `<div class="empty-wrap"><h3>You're all caught up</h3><p>No unseen releases match your filters.</p><button class="link-btn"${dataAttrs({ action: "show-all-releases" })}>Show all releases</button></div>`;
+  }
+  if (activeArtistFilterId || activeTypeFilters.length < 4 || activeWhenFilter) {
     return `<div class="empty-wrap"><h3>No matches</h3><p>Nothing matches the current filters.</p><button class="link-btn"${dataAttrs({ action: "reset-filters" })}>Reset filters</button></div>`;
   }
   return '<p class="empty-state">No releases yet. Check your artists for new releases.</p>';
 }
 
+function _releaseSkeletonHTML() {
+  const row = `<div class="release-item release-skeleton" aria-hidden="true"><div class="release-card static"><div class="skeleton-cover"></div><div class="release-info"><div class="skeleton-line w-60"></div><div class="skeleton-line w-35"></div><div class="skeleton-line w-45"></div></div></div></div>`;
+  return row.repeat(3);
+}
+
 function _renderReleaseCards(releases) {
   // The Today divider is injected once, immediately before the first release
-  // that is not in the future. Feed order is newest-first, so that is exactly
-  // the future/past boundary. Pages append in order, so the same rule holds for
-  // the initial render and for every later page.
+  // that is not in the future. On the default date sort the server orders
+  // upcoming releases soonest-first above today and past releases
+  // newest-first below it, so that is exactly the future/past boundary. Other
+  // sorts interleave future and past, so the divider is omitted for them.
   let html = "";
   for (const r of releases) {
-    if (!_todayMarkerInserted && _dateSegment(r.release_date) <= 0) {
+    if (activeSort === "date" && !_todayMarkerInserted && _dateSegment(r.release_date) <= 0) {
       html += _todayDividerHTML();
       _todayMarkerInserted = true;
     }
@@ -878,7 +1017,7 @@ function _updateTodayPill() {
   const pill = document.getElementById("today-pill");
   if (!pill) return;
   const onFeed = document.getElementById("tab-feed")?.classList.contains("active");
-  if (!onFeed || !releaseList.querySelector(".release-item")) {
+  if (!onFeed || activeSort !== "date" || !releaseList.querySelector(".release-item")) {
     pill.classList.add("hidden");
     return;
   }
@@ -921,6 +1060,7 @@ function _scrollToToday() {
 }
 
 async function _jumpToToday() {
+  if (activeSort !== "date") return;
   if (document.getElementById("feed-today")) {
     _scrollToToday();
     return;
@@ -1048,6 +1188,17 @@ async function loadReleases() {
   _todayMarkerInserted = false;
   _teardownReleaseObserver();
 
+  // Skeleton on first load (or when the previous state was empty); keep the
+  // existing cards softly dimmed while a filter change refreshes in place.
+  const hadCards = !!releaseList.querySelector(".release-item:not(.release-skeleton)");
+  if (hadCards) {
+    releaseList.classList.add("is-loading");
+    releaseList.setAttribute("aria-busy", "true");
+  } else {
+    releaseList.setAttribute("aria-busy", "true");
+    releaseList.innerHTML = _releaseSkeletonHTML();
+  }
+
   const params = _releaseFilterParams();
   params.set("limit", RELEASE_PAGE_SIZE);
 
@@ -1061,10 +1212,14 @@ async function loadReleases() {
     _releaseTotal = Number.isFinite(total) ? total : releases.length;
   } catch {
     if (seq !== _releaseRequestSeq) return;
-    releaseList.innerHTML = '<p class="empty-state">Failed to load releases.</p>';
+    releaseList.classList.remove("is-loading");
+    releaseList.removeAttribute("aria-busy");
+    releaseList.innerHTML = `<div class="empty-wrap" role="alert"><h3>Couldn't load releases</h3><p>Check that the app is still running, then try again.</p><button class="check-btn"${dataAttrs({ action: "retry-load-releases" })}>Try again</button></div>`;
     return;
   }
   if (seq !== _releaseRequestSeq) return;
+  releaseList.classList.remove("is-loading");
+  releaseList.removeAttribute("aria-busy");
 
   if (!releases.length) {
     releaseList.innerHTML = _releaseEmptyStateHTML();
@@ -1236,6 +1391,14 @@ function renderReleaseCard(r) {
   const relativeHtml = relativeLabel
     ? ` <span class="release-relative ${dateSegment > 0 ? "is-upcoming" : dateSegment === 0 ? "is-today" : "is-past"}">${esc(relativeLabel)}</span>`
     : "";
+  // Upcoming (or today's) full-date releases can be saved to a calendar. A
+  // plain download link is enough; the document click handler ignores anchors
+  // without data-action so it won't also expand the card.
+  const calendarBtn = r.is_visible !== 0
+    && _parseReleaseDate(r.release_date)?.precision === "day"
+    && dateSegment >= 0
+    ? `<a class="release-cal-link" href="/api/calendar.ics?release_id=${encodeURIComponent(r.id)}" download title="Download this release as a calendar reminder (.ics)" aria-label="Add ${esc(r.title)} to calendar">+ Calendar</a>`
+    : "";
 
   return `
     <div class="release-item ${r.notified === 0 ? "unseen" : ""} ${r.is_visible === 0 ? "is-hidden" : ""}" data-id="${esc(r.id)}" data-mbid="${esc(r.mbid)}" data-source="${esc(source)}">
@@ -1256,6 +1419,7 @@ function renderReleaseCard(r) {
               </button>`}
               ${trackBtn}
               ${streamBtn}
+              ${calendarBtn}
             </span>
           </div>
         </div>
@@ -1263,7 +1427,7 @@ function renderReleaseCard(r) {
           <a class="release-source-link" href="${esc(viewUrl)}" target="_blank" rel="noopener" title="View on ${source === 'musicbrainz' ? 'MusicBrainz' : source === 'itunes' ? 'Apple Music' : source === 'bandcamp' ? 'Bandcamp' : 'SoundCloud'}">
             ${sourceBadge}
           </a>
-          ${r.notified === 0 ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} aria-label="Mark ${esc(r.title)} as seen">NEW</button>` : ""}
+          ${r.notified === 0 ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} title="Added since your last check — click to mark seen" aria-label="Mark ${esc(r.title)} as seen">UNSEEN</button>` : ""}
         </div>
       </div>
       <div class="tracklist-section"></div>

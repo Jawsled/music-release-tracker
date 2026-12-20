@@ -9,6 +9,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Optional
+from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import FastAPI, Query, Request, Response
@@ -27,6 +28,7 @@ import external_links
 import logstore
 import covers
 import artwork
+import calendar_feed
 import cache
 
 HOST = "127.0.0.1"
@@ -1210,7 +1212,7 @@ async def add_artist(body: ArtistAddRequest):
         count = 0
         async with db.batch():
             if body.source == "musicbrainz":
-                releases = await musicbrainz.get_artist_releases(body.id)
+                releases = await _get_artist_catalog(body.id)
                 for rel in releases:
                     inserted = db.add_release(
                         mbid=rel["mbid"],
@@ -1313,7 +1315,7 @@ async def add_artist(body: ArtistAddRequest):
     count = 0
     async with db.batch():
         if body.source == "musicbrainz":
-            releases = await musicbrainz.get_artist_releases(body.id)
+            releases = await _get_artist_catalog(body.id)
             # (release row id, release-group mbid) for new albums/EPs —
             # tracklists fetched in parallel after the loop instead of
             # one awaited request per album.
@@ -1565,27 +1567,69 @@ async def import_artists(request: Request):
 FEED_PAGE_SIZE = 60
 FEED_PAGE_MAX = 200
 
-# Cursor layout: "release_date|first_seen_at|id". Neither date string can
-# contain the separator, so a plain split is safe.
+# Cursors are opaque to the client. URL-encoded parts keep artist names (or
+# anything else) from colliding with the separator; the first part tags the
+# sort mode. Older "release_date|first_seen_at|id" cursors are still decoded
+# and upgraded in db.get_releases().
 _CURSOR_SEP = "|"
 
 
-def _decode_cursor(raw: str) -> tuple[str, str, int] | None:
-    """Parse an X-Next-Cursor value, or None when absent/malformed."""
+def _decode_cursor(raw: str) -> list[str] | None:
+    """Parse an X-Next-Cursor value, or None when absent/malformed.
+
+    Accepts both the current sort-tagged cursors and the legacy
+    "release_date|first_seen_at|id" form, rejecting malformed ids up front.
+    """
     if not raw:
         return None
-    parts = raw.split(_CURSOR_SEP)
-    if len(parts) != 3:
-        return None
-    date, time, raw_id = parts
     try:
-        return date, time, int(raw_id)
-    except (TypeError, ValueError):
+        parts = [unquote(part) for part in raw.split(_CURSOR_SEP)]
+    except Exception:
         return None
 
+    def _valid_id(value: str) -> bool:
+        try:
+            ident = int(value)
+        except (TypeError, ValueError):
+            return False
+        return 0 < ident <= 9223372036854775807
 
-def _encode_cursor(row: dict) -> str:
-    return f"{row['release_date']}{_CURSOR_SEP}{row['first_seen_at']}{_CURSOR_SEP}{row['id']}"
+    if len(parts) == 3 and parts[0] == "recent":
+        return parts if _valid_id(parts[2]) else None
+    if len(parts) == 3 and parts[0] not in ("date", "recent", "artist"):
+        # Legacy untagged date cursor.
+        return parts if _valid_id(parts[2]) else None
+    if len(parts) == 4 and parts[0] == "artist":
+        return parts if _valid_id(parts[3]) else None
+    if len(parts) == 5 and parts[0] == "date" and parts[1] in ("0", "1"):
+        return parts if _valid_id(parts[4]) else None
+    return None
+
+
+def _encode_cursor(row: dict, sort: str = "date") -> str:
+    if sort == "recent":
+        parts = ["recent", row["first_seen_at"] or "", str(row["id"])]
+    elif sort == "artist":
+        sort_key = row.get("artist_sort_key")
+        if sort_key is None:
+            sort_key = (row.get("artist_name") or "").lower()
+        parts = [
+            "artist",
+            sort_key,
+            row["release_date"] or "",
+            str(row["id"]),
+        ]
+    else:
+        today = date.today().isoformat()
+        phase = "0" if (row.get("release_date") or "") > today else "1"
+        parts = [
+            "date",
+            phase,
+            row.get("release_date") or "",
+            row.get("first_seen_at") or "",
+            str(row["id"]),
+        ]
+    return _CURSOR_SEP.join(quote(part, safe="") for part in parts)
 
 
 @app.get("/api/releases")
@@ -1596,27 +1640,77 @@ async def list_releases(
     unseen_only: bool = Query(False),
     include_hidden: bool = Query(False),
     hidden_only: bool = Query(False),
+    q: str = Query(""),
+    when: str = Query(""),
+    sort: str = Query("date"),
     limit: int = Query(FEED_PAGE_SIZE, ge=1, le=FEED_PAGE_MAX),
     cursor: str = Query(""),
 ):
     # Parse comma-separated type filter; empty means "all"
     type_list = [t.strip() for t in type.split(",")] if type else None
+    q = q.strip()[:120]
+    when = when if when in ("upcoming", "month") else ""
+    sort = sort if sort in ("date", "recent", "artist") else "date"
     filters = dict(
         artist_id=artist_id,
         release_type=type_list,
         unseen_only=unseen_only,
         include_hidden=include_hidden or hidden_only,
         hidden_only=hidden_only,
+        q=q,
+        when=when,
     )
-    releases = db.get_releases(**filters, limit=limit, cursor=_decode_cursor(cursor))
+    releases = db.get_releases(
+        **filters, sort=sort, limit=limit, cursor=_decode_cursor(cursor)
+    )
     # X-Total-Count lets the UI show "N of M"; X-Next-Cursor (empty on the
     # last page) tells it whether to keep paging.
     response.headers["X-Total-Count"] = str(db.count_releases(**filters))
     if len(releases) == limit:
-        response.headers["X-Next-Cursor"] = _encode_cursor(releases[-1])
+        response.headers["X-Next-Cursor"] = _encode_cursor(releases[-1], sort)
     else:
         response.headers["X-Next-Cursor"] = ""
+    for release in releases:
+        release.pop("artist_sort_key", None)
     return releases
+
+
+@app.get("/api/calendar.ics")
+async def calendar_ics(
+    artist_id: Optional[int] = Query(None),
+    type: Optional[str] = Query(None),
+    q: str = Query(""),
+    release_id: Optional[int] = Query(None),
+):
+    """Download upcoming visible releases (or one release) as an .ics file."""
+    if release_id is not None:
+        row = db.get_release_with_artist(release_id)
+        if not row or row.get("is_visible") == 0:
+            return JSONResponse(
+                status_code=404,
+                content={"status": "error", "message": "Release not found."},
+            )
+        releases = [row]
+        filename = "music-release-tracker-release.ics"
+    else:
+        type_list = [t.strip() for t in type.split(",")] if type else None
+        releases = db.get_releases(
+            artist_id=artist_id,
+            release_type=type_list,
+            q=q.strip()[:120],
+            when="upcoming",
+            sort="date",
+        )
+        filename = "music-release-tracker-upcoming.ics"
+    body = calendar_feed.build_ics(releases)
+    return Response(
+        content=body,
+        media_type="text/calendar; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, max-age=0, no-store",
+        },
+    )
 
 @app.get("/api/artwork/download")
 async def download_artwork(
@@ -2024,6 +2118,13 @@ def _titles_match(a: str, b: str) -> bool:
 # hammer MusicBrainz/iTunes/Bandcamp/SoundCloud.
 SCAN_CONCURRENCY = 5
 
+# Seconds during which a catalogue's last MusicBrainz probe is reused instead
+# of repeating it. Back-to-back scans (startup refresh after a manual scan, or
+# the retry pass at the end of a scan) would otherwise re-probe every artist
+# for no possible gain; a release cannot appear upstream and here faster than
+# this window anyway.
+CATALOG_PROBE_REUSE = 300
+
 
 async def _check_one_artist(artist: dict) -> tuple[list[tuple[int, str]], str]:
     """Check one artist. Returns (new_rows, "") or ([], error_message).
@@ -2064,6 +2165,53 @@ def _artist_sources(artist: dict) -> list[str]:
     return enabled[:1] if enabled else ["musicbrainz"]
 
 
+async def _get_artist_catalog(mbid: str) -> list[dict]:
+    """Return an artist's releases, avoiding a full page walk when possible.
+
+    MusicBrainz reports a ``release-count`` for the browse filter we use, so a
+    single cheap request tells us whether the cached catalogue is still
+    complete. The full walk (one request per 100 releases) only runs when that
+    count changed or the cached copy aged out, which is what stops a scan from
+    spending minutes re-reading catalogues that did not change. A scan that
+    follows another within :data:`CATALOG_PROBE_REUSE` reuses the last probe
+    result, so back-to-back scans cost no requests at all.
+    """
+    if not mbid:
+        return []
+    key = f"mb_catalog:{mbid}"
+    entry = cache.read(key)
+    if entry is not None:
+        cached, age = entry
+        if isinstance(cached, dict):
+            releases = cached.get("releases") or []
+            if age < cache.catalog_ttl(releases):
+                probed = cache.read(f"{key}:probe")
+                if probed is not None:
+                    _, probe_age = probed
+                    if probe_age < CATALOG_PROBE_REUSE:
+                        return releases
+                try:
+                    count = await musicbrainz.get_artist_release_count(mbid)
+                except Exception as e:
+                    # The cached copy is still within its TTL, and a busy
+                    # upstream should not cost us a whole artist's check.
+                    logger.warning(
+                        f"Release-count probe failed for {mbid}; "
+                        f"using cached catalogue",
+                        extra={"detail": _error_message(e)},
+                    )
+                    return releases
+                # Record the probe even when nothing changed, so another scan
+                # inside CATALOG_PROBE_REUSE can skip the round-trip entirely.
+                cache.store(f"{key}:probe", {"ok": True})
+                if count == cached.get("count"):
+                    return releases
+    releases, count = await musicbrainz.get_artist_releases_with_count(mbid)
+    cache.store(key, {"count": count, "releases": releases})
+    cache.store(f"{key}:probe", {"ok": True})
+    return releases
+
+
 async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
     """Fetch releases for one artist from every configured source.
 
@@ -2096,7 +2244,7 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
         itunes_changed = False
         for source in _artist_sources(artist):
             if source == "musicbrainz" and has_mb:
-                releases = await musicbrainz.get_artist_releases(artist["mbid"])
+                releases = await _get_artist_catalog(artist["mbid"])
                 for rel in releases:
                     inserted = db.add_release(
                         mbid=rel["mbid"],

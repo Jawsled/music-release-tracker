@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import time
 
@@ -23,8 +24,40 @@ MAX_503_RETRIES = 4       # max retries on 503/429 before giving up
 MAX_NET_RETRIES = 3       # max retries for timeouts / connection errors
 NET_BACKOFF_BASE = 2.0    # base backoff for network errors; doubles each retry (2s, 4s, 8s)
 
+# MB's gateway answers 503 in two very different situations, and its headers
+# say which one:
+#   X-RateLimit-Zone/Who: global
+#       The *whole service* is over its shared capacity. Transient, not our
+#       fault, and MB sends Retry-After: 1. A short retry is all that helps;
+#       backing off for minutes or widening our own pacing just makes the scan
+#       slow for no reason.
+#   anything else (ip, user, ua, ...)
+#       We are sending too fast. Apply the shared cooldown (below).
+GLOBAL_BUSY_MAX_RETRIES = 12  # ~12-15s of patience for a busy spell (bursts run 2-4s)
+GLOBAL_BUSY_DELAY = 1.0       # fallback when Retry-After is absent
+GLOBAL_BUSY_DELAY_MAX = 10.0
+
 # Upstream throttling statuses worth retrying (MB uses 503; 429 is the
 # standard rate-limit code and is handled identically as a safety net).
+#
+# MusicBrainz measures an *average* of 1 request/second per source IP and,
+# once that average is exceeded, declines *every* request (503) until the
+# rate drops again. Pacing at exactly 1.000s therefore leaves no headroom:
+# ordinary timing jitter is enough to trip the limit. And once it trips, a
+# per-request retry only pauses the one request that saw the 503 while the
+# rest of the process keeps the average high, so the throttle re-arms
+# forever. Instead we start slightly slower with jitter, widen the interval
+# when MB pushes back (AIMD), and publish one process-wide cooldown gate
+# that every caller honors, so a single 503 quiets the whole app.
+PACE_BASE = 1.15          # seconds between request starts (MB allows 1.0 avg)
+PACE_JITTER = 0.12        # extra 0..PACE_JITTER, so starts never form a fixed grid
+PACE_MAX = 8.0            # upper bound for the adaptive interval
+PACE_RECOVER = 0.95       # per-success decay back toward PACE_BASE
+PACE_IDLE_RESET = 60.0    # an idle spell this long means the IP average is low again
+
+# Pacing state, shared by every request this process makes.
+_pace_interval: float = PACE_BASE
+_blocked_until: float = 0.0   # monotonic cooldown deadline
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -65,30 +98,82 @@ def _retry_after_seconds(headers) -> float | None:
         return None
 
 
-async def _pace_request() -> None:
-    """Space request starts >=1s apart (MusicBrainz rate policy).
+def _note_success() -> None:
+    """Ease the pacing interval back toward PACE_BASE after a good response."""
+    global _pace_interval
+    if _pace_interval > PACE_BASE:
+        _pace_interval = max(PACE_BASE, _pace_interval * PACE_RECOVER)
 
-    Only the timestamp check is serialized; network I/O happens outside the
-    lock so concurrent requests overlap in flight instead of queueing behind
-    each other (previously a 5-10s retry sleep blocked ALL requests).
+
+def _is_global_busy(response) -> bool:
+    """True when a 503 means MB is globally busy, not that we are too fast."""
+    headers = response.headers
+    zone = (headers.get("X-RateLimit-Zone")
+            or headers.get("X-RateLimit-Who") or "").strip().lower()
+    return zone == "global"
+
+
+def _note_busy(cooldown: float) -> None:
+    """Hold every caller for a short spell while MB's global pool recovers.
+
+    Unlike ``_note_throttled`` this does not widen the pacing interval: the
+    global limiter is shared by every MusicBrainz client on the internet, so
+    our request rate has nothing to do with it.
     """
-    global _last_request_time
+    global _blocked_until
+    deadline = time.monotonic() + cooldown
+    if deadline > _blocked_until:
+        _blocked_until = deadline
+
+
+def _note_throttled(cooldown: float) -> None:
+    """Widen the pacing interval and pause every caller for ``cooldown``.
+
+    The cooldown is a shared deadline rather than a per-request sleep: MB's
+    limit is per IP, so if one request is being throttled, every request this
+    process makes is over budget too. Waiting here (in ``_pace_request``)
+    means the whole app backs off and the average can actually fall.
+    """
+    global _pace_interval, _blocked_until
+    _pace_interval = min(PACE_MAX, _pace_interval * 1.5)
+    deadline = time.monotonic() + cooldown
+    if deadline > _blocked_until:
+        _blocked_until = deadline
+
+
+async def _pace_request() -> None:
+    """Wait until this request may start.
+
+    Enforces the spacing between request starts (PACE_BASE plus jitter) and
+    any shared cooldown published by a 503/429 response. Only the timestamps
+    are serialized; network I/O happens outside the lock so concurrent
+    requests overlap in flight instead of queueing behind each other.
+    """
+    global _last_request_time, _pace_interval
     while True:
         async with _lock:
             now = time.monotonic()
-            elapsed = now - _last_request_time
-            if elapsed >= 1.0:
+            # After a long quiet spell the IP's measured average is certainly
+            # low, so drop any throttling backoff earned during the last burst.
+            if now - _last_request_time > PACE_IDLE_RESET:
+                _pace_interval = PACE_BASE
+            interval = _pace_interval + random.uniform(0.0, PACE_JITTER)
+            earliest = max(_last_request_time + interval, _blocked_until)
+            if now >= earliest:
                 _last_request_time = now
                 return
-            delay = 1.0 - elapsed
+            delay = earliest - now
         await asyncio.sleep(delay)
 
 
 async def _rate_limited_get(url: str, params: dict) -> dict:
-    """Make a GET request with rate limiting (starts spaced >=1s apart).
+    """Make a GET request with rate limiting (starts spaced >=PACE_BASE apart).
 
     Retries automatically on:
-      - 503/429 rate limiting (exponential cooldown, honors Retry-After)
+      - 503 where MB reports the *global* pool is busy: a short retry after
+        Retry-After, with no change to our own pacing (not our rate)
+      - 503/429 rate limiting aimed at us (exponential cooldown, honors
+        Retry-After; pauses every in-flight/queued request, not just this one)
       - timeouts (e.g. ReadTimeout) and connection errors (exponential backoff)
 
     Raises httpx.HTTPStatusError / httpx.RequestError once all retries are
@@ -99,10 +184,12 @@ async def _rate_limited_get(url: str, params: dict) -> dict:
     """
     last_err: Exception | None = None
     throttle_retries = 0
+    busy_retries = 0
     net_retries = 0
 
     # Total attempts bounded so a mix of 503s + timeouts still terminates.
-    max_attempts = MAX_503_RETRIES + MAX_NET_RETRIES + 1
+    max_attempts = (GLOBAL_BUSY_MAX_RETRIES + MAX_503_RETRIES
+                    + MAX_NET_RETRIES + 1)
     for _ in range(max_attempts):
         await _pace_request()
 
@@ -110,11 +197,34 @@ async def _rate_limited_get(url: str, params: dict) -> dict:
         try:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
+            _note_success()
             return resp.json()
 
         except httpx.HTTPStatusError as e:
             last_err = e
             status = e.response.status_code
+            if status == 503 and _is_global_busy(e.response):
+                # Shared MB capacity is exhausted: not our rate. Retry after
+                # the short delay MB asks for, without touching our pacing.
+                if busy_retries >= GLOBAL_BUSY_MAX_RETRIES:
+                    logger.error(
+                        f"MusicBrainz busy (global 503) on {url} after "
+                        f"{busy_retries + 1} attempts, giving up",
+                        extra={"detail": str(e)},
+                    )
+                    raise
+                retry_after = _retry_after_seconds(e.response.headers)
+                delay = min(max(retry_after, 0.5), GLOBAL_BUSY_DELAY_MAX) \
+                    if retry_after else GLOBAL_BUSY_DELAY
+                delay += random.uniform(0.0, 0.25)
+                _note_busy(delay)
+                logger.warning(
+                    f"MusicBrainz is busy (global), retrying "
+                    f"{busy_retries + 1}/{GLOBAL_BUSY_MAX_RETRIES} in {delay:.1f}s",
+                    extra={"detail": url},
+                )
+                busy_retries += 1
+                continue
             if status in (503, 429):
                 if throttle_retries >= MAX_503_RETRIES:
                     logger.error(
@@ -127,13 +237,16 @@ async def _rate_limited_get(url: str, params: dict) -> dict:
                 retry_after = _retry_after_seconds(e.response.headers)
                 if retry_after:
                     cooldown = max(cooldown, min(retry_after, 120.0))
+                # Pause the whole process (not just this request) so the IP's
+                # average actually drops; _pace_request honors the deadline.
+                _note_throttled(cooldown)
                 logger.warning(
-                    f"MusicBrainz rate limit ({status}), retrying "
-                    f"{throttle_retries + 1}/{MAX_503_RETRIES} in {cooldown:.0f}s",
+                    f"MusicBrainz rate limit ({status}), pausing requests "
+                    f"{cooldown:.0f}s, then retrying "
+                    f"{throttle_retries + 1}/{MAX_503_RETRIES}",
                     extra={"detail": url},
                 )
                 throttle_retries += 1
-                await asyncio.sleep(cooldown)
                 continue
             logger.error(
                 f"HTTP error {status} on {url}, giving up",
@@ -289,35 +402,31 @@ async def get_artists_by_url(resource_url: str) -> list[dict]:
 async def get_release_tracks(rg_id: str, main_mbid: str = "") -> list[dict]:
     """Fetch tracks for a release group from MusicBrainz.
 
-    Queries /release with the release-group filter to find an actual release,
-    then fetches that release with track info included (plus per-track
-    artist-credit, piggybacked on the same request).
+    A single browse call with inc=recordings+artist-credits returns a release
+    from the group *with its tracklist and per-track artist-credit*, so this
+    costs one MusicBrainz request instead of the previous two (find a release,
+    then fetch it). Half the traffic on every expand and tracklist backfill.
 
     main_mbid: MBID of the tracked artist; their own credit is filtered out
     of each track's credits so only featured/guest artists are listed.
     """
-    # Step 1 – find a release belonging to this release group.
-    # limit=1: only the first release is ever used, and the pacer already
-    # spaces requests >=1s apart, so no extra sleep is needed here.
+    # limit=1: only the first release in the group is used. The pacer spaces
+    # request starts, so no extra sleep is needed here.
     data = await _rate_limited_get(
         f"{BASE_URL}/release",
-        params={"release-group": rg_id, "fmt": "json", "limit": 1},
+        params={
+            "release-group": rg_id,
+            "inc": "recordings+artist-credits",
+            "fmt": "json",
+            "limit": 1,
+        },
     )
 
     releases = data.get("releases") or []
     if not releases:
         return []
 
-    # Use the first release found in this group
-    release_mbid = releases[0].get("id")
-    if not release_mbid:
-        return []
-
-    # Step 2 – fetch tracks for that specific release (include=recordings provides track info)
-    rel = await _rate_limited_get(
-        f"{BASE_URL}/release/{release_mbid}",
-        params={"inc": "recordings+artist-credits", "fmt": "json"},
-    )
+    rel = releases[0]
 
     seen_track_numbers = set()
     all_tracks = []
@@ -689,13 +798,43 @@ async def get_artist_links(mbid: str) -> dict:
     }
 
 
-async def get_artist_releases(mbid: str) -> list[dict]:
-    """Fetch all official release groups for an artist.
+async def get_artist_release_count(mbid: str) -> int:
+    """Number of official releases matching :func:`get_artist_releases`' filter.
+
+    One cheap request (``limit=1``): MusicBrainz's browse response carries a
+    ``release-count`` for the whole query, so callers can tell whether a
+    cached catalogue is still complete without walking every page.
+    """
+    data = await _rate_limited_get(
+        f"{BASE_URL}/release",
+        params={
+            "artist": mbid,
+            "type": "album|ep|single|broadcast|other",
+            "status": "official",
+            "fmt": "json",
+            "limit": 1,
+        },
+    )
+    try:
+        return max(0, int(data.get("release-count") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
+    """Fetch all official release groups for an artist, plus the hit count.
 
     Uses the /release endpoint with status=official and inc=release-groups,
     then deduplicates by release group ID. This filters out bootlegs and
     unofficial releases that the /release-group endpoint cannot distinguish.
     Also fetches the URL to the release-group page from MusicBrainz.
+
+    Browsing /release-group instead would need fewer pages (one release group
+    usually has several official releases), but that browse endpoint rejects
+    inc=releases, so it only offers ``first-release-date`` and no status
+    filter. That would rewrite stored dates backwards (e.g. an album's official
+    date -> the first single's date) and let bootlegs back into the feed, so
+    the extra pages are the cheaper mistake.
 
     artist-credits is included on the same request (no extra API calls) so
     credited/featured artists on each release can be shown in the UI.
@@ -703,11 +842,15 @@ async def get_artist_releases(mbid: str) -> list[dict]:
     Fetches all primary release types (Album, EP, Single, Broadcast, Other) to match
     everything on the artist's releases page. Recordings are excluded as they are
     individual tracks rather than commercial releases.
+
+    The returned count is MusicBrainz's ``release-count`` for the same
+    filters, for later comparison against :func:`get_artist_release_count`.
     """
     seen_rg_ids = set()
     all_releases = []
     offset = 0
     limit = 100
+    total = 0
 
     while True:
         data = await _rate_limited_get(
@@ -722,6 +865,7 @@ async def get_artist_releases(mbid: str) -> list[dict]:
                 "offset": offset,
             },
         )
+        total = data.get("release-count", total)
 
         for release in data.get("releases", []):
             rg = release.get("release-group", {})
@@ -753,12 +897,17 @@ async def get_artist_releases(mbid: str) -> list[dict]:
                 "credits": _extract_credits(release.get("artist-credit"), mbid),
             })
 
-        total = data.get("release-count", 0)
         offset += limit
         if offset >= total:
             break
 
-    return all_releases
+    return all_releases, total
+
+
+async def get_artist_releases(mbid: str) -> list[dict]:
+    """Fetch all official release groups for an artist."""
+    releases, _ = await get_artist_releases_with_count(mbid)
+    return releases
 
 
 def normalize_date_for_sort(date_str: str) -> str:

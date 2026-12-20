@@ -32,27 +32,43 @@ TTL_TRACKS_FRESH = 24 * 3600    # 1 day (recently/future released albums)
 TTL_FRESH_DAYS = 30             # releases dated within ±this many days
 TTL_STREAMING = 24 * 3600       # 1 day
 TTL_MB_LINKS = 7 * 24 * 3600    # 7 days
+# An artist's catalogue is normally only re-walked when a cheap upstream
+# count probe says it changed (see app._get_artist_catalog). The TTL is the
+# backstop for edits that don't change the count (dates, titles, credits):
+# a week for settled back catalogues, a day while releases are still fresh.
+TTL_CATALOG = 7 * 24 * 3600     # 7 days
+TTL_CATALOG_FRESH = 24 * 3600   # 1 day
 
 
-def tracks_ttl(release_date: str) -> float:
-    """Tracklist TTL for one release, based on its release date.
+def _is_fresh_date(date_str: str) -> bool:
+    """True when a release date is future/nearby, or missing/unparsable.
 
-    Future dates and dates within :data:`TTL_FRESH_DAYS` count as fresh —
-    that is the window where MusicBrainz entries are still being filled in.
-    Unparsable/partial dates count as fresh too: a missing date is more
-    likely a data gap than a decades-old release, and the cost of one extra
-    daily re-check is negligible.
+    That is the window where MusicBrainz entries are still being filled in,
+    so cached data for them should be re-checked soon.
     """
-    text = (release_date or "").strip()
+    text = (date_str or "").strip()
     try:
         released = date.fromisoformat(text)
     except ValueError:
-        return TTL_TRACKS_FRESH
+        # A missing/partial date is more likely a data gap than a decades-old
+        # release, and one extra daily re-check costs little.
+        return True
     today = datetime.now(timezone.utc).date()
     delta = (released - today).days
-    if -TTL_FRESH_DAYS <= delta <= TTL_FRESH_DAYS:
-        return TTL_TRACKS_FRESH
-    return TTL_TRACKS
+    return -TTL_FRESH_DAYS <= delta <= TTL_FRESH_DAYS
+
+
+def tracks_ttl(release_date: str) -> float:
+    """Tracklist TTL for one release, based on its release date."""
+    return TTL_TRACKS_FRESH if _is_fresh_date(release_date) else TTL_TRACKS
+
+
+def catalog_ttl(releases: list[dict]) -> float:
+    """Catalogue TTL for one artist, based on its release dates."""
+    for rel in releases or []:
+        if _is_fresh_date(rel.get("date", "")):
+            return TTL_CATALOG_FRESH
+    return TTL_CATALOG
 
 
 # Concurrent requests for the same key (e.g. a startup backfill racing a UI
@@ -71,18 +87,34 @@ def _age_seconds(fetched_at: str) -> float | None:
     return (datetime.now(timezone.utc) - dt).total_seconds()
 
 
-def _read(key: str, ttl: float) -> object | None:
+def read(key: str) -> tuple[object, float] | None:
+    """Return ``(value, age_seconds)`` for a stored entry, ignoring its TTL.
+
+    Unlike :func:`cached` this never fetches. Callers that validate an entry
+    another way (e.g. a cheap upstream count probe) decide for themselves
+    whether it is still good.
+    """
     entry = db.cache_get(key)
     if entry is None:
         return None
     value, fetched_at = entry
     age = _age_seconds(fetched_at)
-    if age is None or age >= ttl:
+    if age is None:
         return None
     try:
-        return json.loads(value)
+        return json.loads(value), age
     except (json.JSONDecodeError, TypeError):
         return None
+
+
+def _read(key: str, ttl: float) -> object | None:
+    got = read(key)
+    if got is None:
+        return None
+    value, age = got
+    if age >= ttl:
+        return None
+    return value
 
 
 def store(key: str, payload) -> None:

@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -93,6 +93,12 @@ def get_db() -> sqlite3.Connection:
     if _conn is None:
         _conn = sqlite3.connect(DB_PATH)
         _conn.row_factory = sqlite3.Row
+        # SQLite's LOWER()/LIKE only fold ASCII. Search and artist sorting
+        # should also match accented letters ("edith" / "Édith"), so use a
+        # Python-side lowercasing helper for those columns.
+        _conn.create_function(
+            "MRT_LOWER", 1, lambda value: (value or "").lower()
+        )
         _conn.execute("PRAGMA foreign_keys = ON")
         _conn.execute("PRAGMA journal_mode = WAL")
         # Local single-user app: NORMAL is durability-safe under WAL (a power
@@ -818,12 +824,19 @@ def add_release(
     return cursor.lastrowid if return_id else True
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE wildcards so a user's search text matches literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _release_filters(
     artist_id: int | None = None,
     release_type: list[str] | None = None,
     unseen_only: bool = False,
     include_hidden: bool = False,
     hidden_only: bool = False,
+    q: str = "",
+    when: str = "",
 ) -> tuple[str, list]:
     """Build the shared WHERE clause + params for release queries.
 
@@ -846,15 +859,45 @@ def _release_filters(
         params.extend(release_type)
     if unseen_only:
         where.append("r.notified = 0")
+    query = (q or "").strip()
+    if query:
+        needle = f"%{_escape_like(query.lower())}%"
+        where.append(
+            "(MRT_LOWER(r.title) LIKE ? ESCAPE '\\' OR MRT_LOWER(a.name) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([needle, needle])
+    today = date.today().isoformat()
+    if when == "upcoming":
+        where.append("r.release_date >= ?")
+        params.append(today)
+    elif when == "month":
+        where.append("substr(r.release_date, 1, 7) = ?")
+        params.append(today[:7])
 
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     return clause, params
 
 
-# Feed ordering. id is appended as a tiebreaker so the ordering is total,
-# which is what makes the cursor below unambiguous when two releases share a
-# date and a first_seen_at.
-_RELEASE_ORDER = " ORDER BY r.release_date DESC, r.first_seen_at DESC, r.id DESC"
+# Feed ordering. The default "date" ordering is a timeline: upcoming releases
+# soonest-first above the Today divider, then past releases newest-first. Each
+# mode has a total order (id tiebreaker) so keyset cursors stay unambiguous.
+_DATE_PHASE = "(CASE WHEN r.release_date > ? THEN 0 ELSE 1 END)"
+_DATE_ORDER = (
+    " ORDER BY " + _DATE_PHASE + " ASC,"
+    " CASE WHEN r.release_date > ? THEN r.release_date END ASC,"
+    " CASE WHEN r.release_date <= ? THEN r.release_date END DESC,"
+    " r.first_seen_at DESC, r.id DESC"
+)
+_RELEASE_ORDER = _DATE_ORDER  # legacy alias
+
+
+def _legacy_cursor(parts: list[str], today: str) -> list[str] | None:
+    """Accept the old date cursor ("release_date|first_seen|id") too."""
+    if len(parts) != 3:
+        return None
+    date_value, time_value, raw_id = parts
+    phase = "1" if date_value <= today else "0"
+    return ["date", phase, date_value, time_value, raw_id]
 
 
 def get_releases(
@@ -864,15 +907,17 @@ def get_releases(
     include_hidden: bool = False,
     hidden_only: bool = False,
     limit: int | None = None,
-    cursor: tuple[str, str, int] | None = None,
+    cursor: list[str] | None = None,
+    sort: str = "date",
+    q: str = "",
+    when: str = "",
 ) -> list[dict]:
-    """Fetch releases, newest first.
+    """Fetch releases for the feed.
 
-    ``limit``/``cursor`` drive feed pagination. ``cursor`` is the
-    (release_date, first_seen_at, id) of the last row already shown; only rows
-    strictly older than it are returned. A cursor (rather than OFFSET) means
-    hiding/marking a visible card can't make the next page skip a release.
-    Without ``limit`` every matching row is returned (internal callers).
+    ``limit``/``cursor`` drive feed pagination. The cursor is the sort key of
+    the last row already shown, so hiding or marking a visible card can't make
+    the next page skip a release. Without ``limit`` every matching row is
+    returned (internal callers).
     """
     conn = get_db()
     clause, params = _release_filters(
@@ -881,10 +926,13 @@ def get_releases(
         unseen_only=unseen_only,
         include_hidden=include_hidden,
         hidden_only=hidden_only,
+        q=q,
+        when=when,
     )
 
     query = (
-        "SELECT r.*, a.name as artist_name, a.mbid as artist_mbid, "
+        "SELECT r.*, a.name as artist_name, MRT_LOWER(a.name) as artist_sort_key, "
+        "a.mbid as artist_mbid, "
         "a.soundcloud_permalink as artist_soundcloud_permalink, "
         "a.bandcamp_url as artist_bandcamp_url, "
         "d.title as duplicate_title, "
@@ -896,16 +944,55 @@ def get_releases(
         "LEFT JOIN releases d ON d.id = r.duplicate_of" + clause
     )
 
-    if cursor is not None:
-        c_date, c_time, c_id = cursor
-        query += (
-            " AND (r.release_date < ?"
-            " OR (r.release_date = ? AND r.first_seen_at < ?)"
-            " OR (r.release_date = ? AND r.first_seen_at = ? AND r.id < ?))"
-        )
-        params.extend([c_date, c_date, c_time, c_date, c_time, c_id])
+    today = date.today().isoformat()
+    if sort not in ("date", "recent", "artist"):
+        sort = "date"
+    if cursor and cursor[0] not in ("date", "recent", "artist"):
+        cursor = _legacy_cursor(cursor, today)
 
-    query += _RELEASE_ORDER
+    if sort == "recent":
+        if cursor and len(cursor) >= 3 and cursor[0] == "recent":
+            c_time, c_id = cursor[1], int(cursor[2])
+            query += (
+                " AND (r.first_seen_at < ?"
+                " OR (r.first_seen_at = ? AND r.id < ?))"
+            )
+            params.extend([c_time, c_time, c_id])
+        query += " ORDER BY r.first_seen_at DESC, r.id DESC"
+    elif sort == "artist":
+        if cursor and len(cursor) >= 4 and cursor[0] == "artist":
+            c_name, c_date, c_id = cursor[1], cursor[2], int(cursor[3])
+            query += (
+                " AND (MRT_LOWER(a.name) > ?"
+                " OR (MRT_LOWER(a.name) = ? AND (r.release_date < ?"
+                " OR (r.release_date = ? AND r.id < ?))))"
+            )
+            params.extend([c_name, c_name, c_date, c_date, c_id])
+        query += " ORDER BY MRT_LOWER(a.name) ASC, r.release_date DESC, r.id DESC"
+    else:
+        if cursor and len(cursor) >= 5 and cursor[0] == "date":
+            c_phase = cursor[1]
+            c_date, c_time, c_id = cursor[2], cursor[3], int(cursor[4])
+            tail = (
+                "r.release_date = ? AND (r.first_seen_at < ?"
+                " OR (r.first_seen_at = ? AND r.id < ?))"
+            )
+            if c_phase == "0":
+                query += (
+                    f" AND ({_DATE_PHASE} > 0 OR ({_DATE_PHASE} = 0 AND"
+                    f" (r.release_date > ? OR ({tail}))))"
+                )
+                params.extend([
+                    today, today, c_date, c_date, c_time, c_time, c_id,
+                ])
+            else:
+                query += (
+                    f" AND ({_DATE_PHASE} = 1 AND"
+                    f" (r.release_date < ? OR ({tail})))"
+                )
+                params.extend([today, c_date, c_date, c_time, c_time, c_id])
+        query += _DATE_ORDER
+        params.extend([today, today, today])
 
     if limit is not None:
         query += " LIMIT ?"
@@ -949,6 +1036,8 @@ def count_releases(
     unseen_only: bool = False,
     include_hidden: bool = False,
     hidden_only: bool = False,
+    q: str = "",
+    when: str = "",
 ) -> int:
     """Total releases matching the same filters get_releases() uses."""
     conn = get_db()
@@ -958,8 +1047,13 @@ def count_releases(
         unseen_only=unseen_only,
         include_hidden=include_hidden,
         hidden_only=hidden_only,
+        q=q,
+        when=when,
     )
-    row = conn.execute("SELECT COUNT(*) AS c FROM releases r" + clause, params).fetchone()
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM releases r JOIN artists a ON r.artist_id = a.id" + clause,
+        params,
+    ).fetchone()
     return row["c"] if row else 0
 
 
@@ -1199,6 +1293,19 @@ def get_release_by_mbid(mbid: str, artist_id: int) -> dict | None:
     row = conn.execute(
         "SELECT * FROM releases WHERE mbid = ? AND artist_id = ?",
         (mbid, artist_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_release_with_artist(release_id: int) -> dict | None:
+    """Look up one release by its internal row id, including artist fields."""
+    conn = get_db()
+    row = conn.execute(
+        """SELECT r.*, a.name as artist_name, a.mbid as artist_mbid
+           FROM releases r
+           JOIN artists a ON r.artist_id = a.id
+           WHERE r.id = ?""",
+        (int(release_id),),
     ).fetchone()
     return dict(row) if row else None
 

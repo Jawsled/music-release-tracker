@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Music Release Tracker</title>
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-    <link rel="stylesheet" href="/static/style.css?v=26">
+    <link rel="stylesheet" href="/static/style.css?v=28">
 </head>
 <body>
     <header class="app-header">
@@ -14,6 +14,10 @@
             <a href="#/feed" class="nav-link active" data-route="feed">Feed <span id="unseen-badge" class="badge hidden" title="Unseen releases">0</span></a>
             <a href="#/artists" class="nav-link" data-route="artists">Artists</a>
             <span class="nav-spacer"></span>
+            <button type="button" id="global-scan-indicator" class="nav-btn nav-scan-indicator hidden" data-action="show-scan-progress" title="Show check progress">
+                <span class="check-spinner" aria-hidden="true"></span>
+                <span id="global-scan-label">Checking…</span>
+            </button>
             <button class="nav-btn nav-btn-quiet" id="logs-btn">Logs</button>
             <button class="nav-btn nav-btn-quiet" id="settings-btn">Settings</button>
         </nav>
@@ -160,7 +164,11 @@
                         </div>
                     </div>
 
-                    <label class="checkbox-label"><input type="checkbox" id="filter-unseen"> New only</label>
+                    <div class="feed-search">
+                        <input type="search" id="feed-search-input" placeholder="Search titles or artists…" aria-label="Search releases" autocomplete="off" spellcheck="false">
+                        <button type="button" id="feed-search-clear" class="feed-search-clear hidden" data-action="clear-feed-search" aria-label="Clear release search" title="Clear search">✕</button>
+                    </div>
+                    <label class="checkbox-label" title="Show only releases added since your last check"><input type="checkbox" id="filter-unseen"> Unseen only</label>
                     <label class="checkbox-label" title="Show only hidden releases"><input type="checkbox" id="filter-hidden" data-change-action="load-releases"> Hidden only</label>
                     <div class="check-control">
                         <button id="check-btn" class="check-btn check-now-btn" title="Check all artists — archived artists are skipped">Check All Artists</button>
@@ -179,8 +187,23 @@
                         <button type="button" class="chip active" data-type="Single" data-action="toggle-type" aria-pressed="true">Singles</button>
                         <button type="button" class="chip active" data-type="Other" data-action="toggle-type" aria-pressed="true">Others</button>
                     </div>
+                    <div class="date-chips" role="group" aria-label="Filter by release date">
+                        <button type="button" class="chip" data-when="upcoming" data-action="toggle-when" aria-pressed="false" title="Show today's and upcoming releases">Upcoming</button>
+                        <button type="button" class="chip" data-when="month" data-action="toggle-when" aria-pressed="false" title="Show releases dated this month">This month</button>
+                    </div>
+                    <label class="sort-control" title="Sort releases">
+                        <span class="sort-label">Sort</span>
+                        <select id="feed-sort" class="sort-select" aria-label="Sort releases">
+                            <option value="date">Release date</option>
+                            <option value="recent">Recently added</option>
+                            <option value="artist">Artist A–Z</option>
+                        </select>
+                    </label>
                     <button type="button" id="reset-filters-btn" class="link-btn hidden" data-action="reset-filters">Reset filters</button>
-                    <button id="markallasseen" class="link-btn mark-seen-link">Mark All as Seen</button>
+                    <div class="filters-tail">
+                        <a id="calendar-export-link" class="link-btn calendar-export-link" href="/api/calendar.ics" title="Download upcoming releases as an .ics calendar file">Calendar (.ics)</a>
+                        <button id="markallasseen" class="link-btn mark-seen-link">Mark All as Seen</button>
+                    </div>
 
                     <!-- Popup panel (appears when clicking Check Now) -->
                     <div id="check-popup" class="check-popup hidden" role="dialog" aria-label="Check progress">
@@ -200,6 +223,7 @@
                         <div class="popup-footer">
                             <button id="pause-btn" class="pause-btn hidden" data-action="toggle-pause-check">⏸ Pause</button>
                             <label class="checkbox-label" title="Play a chime when a check finishes"><input type="checkbox" id="sound-enabled" checked> chime on completion</label>
+                            <label class="checkbox-label" title="Show a desktop alert when a check finishes while this tab is in the background"><input type="checkbox" id="notify-enabled"> desktop alert</label>
                         </div>
 
                         <!-- Results -->
@@ -334,13 +358,13 @@
     </div>
 
     <script src="/static/js/core.js?v=26"></script>
-    <script src="/static/js/feed.js?v=31"></script>
+    <script src="/static/js/feed.js?v=32"></script>
     <script src="/static/js/artists.js?v=33"></script>
-    <script src="/static/js/check.js?v=28"></script>
+    <script src="/static/js/check.js?v=29"></script>
     <script src="/static/js/misc.js?v=24"></script>
     <script src="/static/js/panels.js?v=27"></script>
     <script src="/static/js/modal.js?v=28"></script>
-    <script src="/static/js/init.js?v=25"></script>
+    <script src="/static/js/init.js?v=26"></script>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>
