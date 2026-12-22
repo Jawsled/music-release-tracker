@@ -1,11 +1,13 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Music Release Tracker</title>
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-    <link rel="stylesheet" href="/static/style.css?v=28">
+    <script src="/static/js/themes.js?v=1"></script>
+    <script>if (typeof applyCachedTheme === "function") applyCachedTheme();</script>
+    <link rel="stylesheet" href="/static/style.css?v=43">
 </head>
 <body>
     <header class="app-header">
@@ -55,6 +57,23 @@
             <button class="popup-close-btn" data-action="toggle-settings-panel" aria-label="Close settings">✕</button>
         </div>
         <div class="settings-container">
+            <div class="settings-section" id="settings-theme-section">
+                <h3>Theme</h3>
+                <p class="settings-hint">Pick a color scheme or build your own. Changes apply instantly and save automatically.</p>
+                <div id="theme-preset-grid" class="theme-preset-grid" role="group" aria-label="Theme presets"></div>
+                <span id="theme-status" class="settings-status theme-status" aria-live="polite"></span>
+                <div id="theme-custom-editor" class="theme-custom-editor hidden">
+                    <div class="theme-custom-row">
+                        <label for="theme-custom-base">Start from</label>
+                        <select id="theme-custom-base" class="theme-custom-select"></select>
+                    </div>
+                    <p class="settings-hint theme-custom-hint">Edit any color below; related shades and contrast colors are derived automatically.</p>
+                    <div id="theme-custom-fields" class="theme-custom-fields"></div>
+                    <div class="theme-custom-actions">
+                        <button type="button" class="link-btn" id="theme-custom-reset">Reset to <span id="theme-custom-reset-label">Warm</span></button>
+                    </div>
+                </div>
+            </div>
             <div class="settings-section">
                 <h3>Sources</h3>
                 <p class="settings-hint">Enable or disable data sources for search and release checking. Changes save automatically.</p>
@@ -93,6 +112,19 @@
                         <span class="settings-toggle-label">Check for duplicates on startup</span>
                     </label>
                 </div>
+                <div class="settings-field">
+                    <span class="settings-field-label">Start feed showing</span>
+                    <div class="settings-radio-group">
+                        <label class="settings-radio">
+                            <input type="radio" name="setting-startup-artist" id="setting-startup-artist-all" value="all" data-change-action="save-settings">
+                            <span>All artists</span>
+                        </label>
+                        <label class="settings-radio">
+                            <input type="radio" name="setting-startup-artist" id="setting-startup-artist-favorites" value="favorites" data-change-action="save-settings">
+                            <span>★ Favourites only</span>
+                        </label>
+                    </div>
+                </div>
             </div>
             <div class="settings-section">
                 <h3>Server</h3>
@@ -104,6 +136,23 @@
                     <p class="settings-hint" id="setting-port-hint">Preferred port for the web UI. Restart the app to apply. If the port is in use (or reserved by Windows), the app uses a nearby port instead. The <code>--port</code> argument and <code>MUSIC_RELEASE_TRACKER_PORT</code> environment variable take precedence.</p>
                     <p class="settings-hint">Current session: <span id="setting-port-current"></span></p>
                 </div>
+            </div>
+            <div class="settings-section" id="settings-calendar-section">
+                <h3>Calendar</h3>
+                <p class="settings-hint">Reminders added to subscribed calendars and downloaded .ics files for upcoming releases with a full date. Month/year-only releases are skipped.</p>
+                <div class="settings-toggles">
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-cal-reminder-day-before" data-change-action="save-settings">
+                        <span class="settings-toggle-label">Remind me the day before</span>
+                        <span class="settings-toggle-desc">09:00 the day before</span>
+                    </label>
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-cal-reminder-release-day" data-change-action="save-settings">
+                        <span class="settings-toggle-label">Remind me on release day</span>
+                        <span class="settings-toggle-desc">09:00 on release day</span>
+                    </label>
+                </div>
+                <p class="settings-hint">Subscribed calendars poll the feed about every 30 minutes. New reminder choices apply on the next refresh.</p>
             </div>
             <div class="settings-section">
                 <h3>Maintenance</h3>
@@ -152,7 +201,7 @@
     <main>
         <!-- Feed Tab -->
         <section id="tab-feed" class="tab-content active">
-            <div class="filters">
+            <div class="filters" id="feed-filters">
                 <div class="filters-row filters-row-scope">
                     <!-- Artist filter: searchable dropdown -->
                     <div class="filter-dropdown" id="artist-filter-wrapper">
@@ -168,8 +217,44 @@
                         <input type="search" id="feed-search-input" placeholder="Search titles or artists…" aria-label="Search releases" autocomplete="off" spellcheck="false">
                         <button type="button" id="feed-search-clear" class="feed-search-clear hidden" data-action="clear-feed-search" aria-label="Clear release search" title="Clear search">✕</button>
                     </div>
-                    <label class="checkbox-label" title="Show only releases added since your last check"><input type="checkbox" id="filter-unseen"> Unseen only</label>
-                    <label class="checkbox-label" title="Show only hidden releases"><input type="checkbox" id="filter-hidden" data-change-action="load-releases"> Hidden only</label>
+
+                    <!-- Mobile only: opens the secondary-filter bottom sheet (source + sort).
+                         On desktop the sheet lays out inline between search and Check. -->
+                    <button type="button" id="feed-filters-toggle" class="filter-btn feed-filters-toggle" data-action="toggle-feed-filters" aria-expanded="false" aria-controls="feed-filter-sheet">
+                        <span>Filters</span><span id="feed-filters-count" class="filter-count-badge hidden" aria-hidden="true">0</span>
+                    </button>
+
+                    <!-- Secondary filters: inline on desktop, bottom sheet on mobile -->
+                    <div class="filter-sheet" id="feed-filter-sheet" role="region" aria-label="More filters">
+                        <div class="filter-sheet-head">
+                            <span class="filter-sheet-title">More filters</span>
+                            <button type="button" class="popup-close-btn" data-action="close-feed-filters" aria-label="Close filters">✕</button>
+                        </div>
+                        <div class="filter-sheet-body">
+                            <label class="sort-control" title="Filter by source">
+                                <span class="sort-label">Source</span>
+                                <span class="select-wrap"><select id="feed-source-filter" class="sort-select" aria-label="Filter by source">
+                                    <option value="">All sources</option>
+                                    <option value="musicbrainz">MusicBrainz</option>
+                                    <option value="itunes">Apple Music</option>
+                                    <option value="bandcamp">Bandcamp</option>
+                                    <option value="soundcloud">SoundCloud</option>
+                                </select></span>
+                            </label>
+                            <label class="sort-control" title="Sort releases">
+                                <span class="sort-label">Sort</span>
+                                <span class="select-wrap"><select id="feed-sort" class="sort-select" aria-label="Sort releases">
+                                    <option value="date">Release date</option>
+                                    <option value="recent">Recently added</option>
+                                    <option value="artist">Artist A–Z</option>
+                                </select></span>
+                            </label>
+                        </div>
+                        <div class="filter-sheet-foot">
+                            <button type="button" class="check-btn" data-action="close-feed-filters">Show results</button>
+                        </div>
+                    </div>
+
                     <div class="check-control">
                         <button id="check-btn" class="check-btn check-now-btn" title="Check all artists — archived artists are skipped">Check All Artists</button>
                         <button type="button" id="check-history-btn" class="check-btn check-history-btn" data-action="toggle-check-history" aria-haspopup="true" aria-expanded="false" aria-label="Show last scan results" title="Show last scan results">
@@ -180,29 +265,23 @@
                     </div>
                 </div>
                 <div class="filters-row filters-row-refine">
-                    <!-- Release type: toggle chips (multi-select; none selected = all) -->
-                    <div class="type-chips" role="group" aria-label="Filter by release type">
-                        <button type="button" class="chip active" data-type="Album" data-action="toggle-type" aria-pressed="true">Albums</button>
-                        <button type="button" class="chip active" data-type="EP" data-action="toggle-type" aria-pressed="true">EPs</button>
-                        <button type="button" class="chip active" data-type="Single" data-action="toggle-type" aria-pressed="true">Singles</button>
-                        <button type="button" class="chip active" data-type="Other" data-action="toggle-type" aria-pressed="true">Others</button>
-                    </div>
-                    <div class="date-chips" role="group" aria-label="Filter by release date">
-                        <button type="button" class="chip" data-when="upcoming" data-action="toggle-when" aria-pressed="false" title="Show today's and upcoming releases">Upcoming</button>
-                        <button type="button" class="chip" data-when="month" data-action="toggle-when" aria-pressed="false" title="Show releases dated this month">This month</button>
-                    </div>
-                    <label class="sort-control" title="Sort releases">
-                        <span class="sort-label">Sort</span>
-                        <select id="feed-sort" class="sort-select" aria-label="Sort releases">
-                            <option value="date">Release date</option>
-                            <option value="recent">Recently added</option>
-                            <option value="artist">Artist A–Z</option>
-                        </select>
-                    </label>
-                    <button type="button" id="reset-filters-btn" class="link-btn hidden" data-action="reset-filters">Reset filters</button>
-                    <div class="filters-tail">
-                        <a id="calendar-export-link" class="link-btn calendar-export-link" href="/api/calendar.ics" title="Download upcoming releases as an .ics calendar file">Calendar (.ics)</a>
-                        <button id="markallasseen" class="link-btn mark-seen-link">Mark All as Seen</button>
+                    <!-- One swipeable chip strip on mobile; wraps on desktop -->
+                    <div class="filter-chips-scroll" id="feed-filter-chips">
+                        <!-- Release type: toggle chips (multi-select; none selected = all) -->
+                        <div class="type-chips" role="group" aria-label="Filter by release type">
+                            <button type="button" class="chip active" data-type="Album" data-action="toggle-type" aria-pressed="true">Albums</button>
+                            <button type="button" class="chip active" data-type="EP" data-action="toggle-type" aria-pressed="true">EPs</button>
+                            <button type="button" class="chip active" data-type="Single" data-action="toggle-type" aria-pressed="true">Singles</button>
+                            <button type="button" class="chip active" data-type="Other" data-action="toggle-type" aria-pressed="true">Others</button>
+                        </div>
+                        <div class="date-chips" role="group" aria-label="Filter by release date">
+                            <button type="button" class="chip" data-when="upcoming" data-action="toggle-when" aria-pressed="false" title="Show today's and upcoming releases">Upcoming</button>
+                            <button type="button" class="chip" data-when="month" data-action="toggle-when" aria-pressed="false" title="Show releases dated this month">This month</button>
+                        </div>
+                        <div class="quick-chips" role="group" aria-label="Quick filters">
+                            <label class="checkbox-label" title="Show only releases added since your last check"><input type="checkbox" id="filter-unseen"> Unseen only</label>
+                            <label class="checkbox-label" title="Show only hidden releases"><input type="checkbox" id="filter-hidden" data-change-action="load-releases"> Hidden only</label>
+                        </div>
                     </div>
 
                     <!-- Popup panel (appears when clicking Check Now) -->
@@ -236,6 +315,20 @@
                             <button class="check-btn" data-action="view-new-results">View new in feed</button>
                         </div>
                     </div>
+                </div>
+            </div>
+            <div id="feed-filter-scrim" class="panel-scrim feed-filter-scrim hidden" data-action="close-feed-filters" aria-hidden="true"></div>
+
+            <!-- Results header: count + removable active-filter chips + feed actions -->
+            <div id="feed-results-bar" class="feed-results-bar">
+                <div class="feed-results-main">
+                    <span id="feed-result-count" class="feed-result-count" aria-live="polite"></span>
+                    <div id="active-filter-chips" class="active-filter-chips" aria-label="Active filters"></div>
+                    <button type="button" id="reset-filters-btn" class="chip chip-clear hidden" data-action="reset-filters" title="Clear all filters">Clear all</button>
+                </div>
+                <div class="feed-results-actions">
+                    <button type="button" id="calendar-export-link" class="link-btn calendar-export-link" data-action="open-calendar-modal" title="Subscribe to or download upcoming releases as an .ics calendar">Calendar (.ics)</button>
+                    <button id="markallasseen" class="link-btn mark-seen-link">Mark All as Seen</button>
                 </div>
             </div>
 
@@ -357,14 +450,50 @@
         </div>
     </div>
 
+    <!-- Calendar subscribe modal -->
+    <div id="calendar-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="calendar-modal-title">
+        <div class="modal-content calendar-modal-content">
+            <div class="modal-header">
+                <h3 id="calendar-modal-title">Calendar feed</h3>
+                <button type="button" class="popup-close-btn" id="calendar-modal-close" aria-label="Close calendar dialog">✕</button>
+            </div>
+            <div class="modal-body">
+                <p id="calendar-modal-summary" class="calendar-summary">Loading upcoming releases…</p>
+                <p id="calendar-modal-partial" class="calendar-note hidden"></p>
+                <div class="calendar-url-field">
+                    <label class="settings-field-label" for="calendar-subscribe-url">Subscription URL</label>
+                    <div class="calendar-url-row">
+                        <input type="text" id="calendar-subscribe-url" class="calendar-url-input" readonly aria-label="Calendar subscription URL">
+                        <button type="button" class="check-btn" id="calendar-copy-url-btn">Copy</button>
+                    </div>
+                    <p class="settings-hint">Add this URL as a calendar subscription (“From URL”) in Google Calendar, Apple Calendar or Outlook. Subscribed calendars keep the release list in sync, and the URL follows the current artist, type, search and source filters.</p>
+                </div>
+                <div class="calendar-url-field">
+                    <label class="settings-field-label" for="calendar-webcal-url">webcal:// link (Apple Calendar / Outlook)</label>
+                    <div class="calendar-url-row">
+                        <input type="text" id="calendar-webcal-url" class="calendar-url-input" readonly aria-label="Calendar webcal link">
+                        <button type="button" class="check-btn" id="calendar-copy-webcal-btn">Copy</button>
+                    </div>
+                    <p class="settings-hint">Opens the subscription directly in calendar apps that understand the <code>webcal://</code> scheme. The feed is hosted by this app on your computer, so only this machine can refresh it.</p>
+                </div>
+                <p id="calendar-reminder-note" class="calendar-note"></p>
+                <div class="calendar-actions">
+                    <button type="button" class="link-btn" data-action="close-calendar-modal">Close</button>
+                    <a class="check-btn calendar-download-btn" id="calendar-download-link" href="/api/calendar.ics">Download .ics</a>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="/static/js/core.js?v=26"></script>
-    <script src="/static/js/feed.js?v=32"></script>
-    <script src="/static/js/artists.js?v=33"></script>
-    <script src="/static/js/check.js?v=29"></script>
+    <script src="/static/js/feed.js?v=42"></script>
+    <script src="/static/js/artists.js?v=34"></script>
+    <script src="/static/js/check.js?v=32"></script>
     <script src="/static/js/misc.js?v=24"></script>
-    <script src="/static/js/panels.js?v=27"></script>
+    <script src="/static/js/panels.js?v=32"></script>
     <script src="/static/js/modal.js?v=28"></script>
-    <script src="/static/js/init.js?v=26"></script>
+    <script src="/static/js/calendar.js?v=2"></script>
+    <script src="/static/js/init.js?v=29"></script>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>

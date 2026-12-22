@@ -1,5 +1,8 @@
 // --- Init ---
 restoreFeedFilters();     // apply saved feed filters before the first load
+initThemeUI();            // theme picker + custom color editor (themes.js)
+(async () => {
+await applyStartupArtistFilter();  // startup landing preference (Favourites vs All)
 
 // On a plain "#/feed" load, encode the restored filters into the current
 // history entry (without adding one) so Back/Forward has a baseline. If the URL
@@ -27,7 +30,7 @@ document.addEventListener("keydown", e => {
     target.tagName === "INPUT" || target.tagName === "TEXTAREA" ||
     target.tagName === "SELECT" || target.isContentEditable
   )) return;
-  const modalOpen = ["confirm-modal", "artwork-modal", "link-source-modal"].some(id => {
+  const modalOpen = ["confirm-modal", "artwork-modal", "link-source-modal", "calendar-modal"].some(id => {
     const el = document.getElementById(id);
     return el && !el.classList.contains("hidden");
   });
@@ -65,3 +68,4 @@ document.addEventListener("keydown", e => {
     showToast("Shortcuts: / focus search · c check feed · 1 Feed · 2 Artists · Esc close popups", null, null, 8000);
   }
 });
+})();

@@ -12,6 +12,18 @@ from datetime import date, datetime, timedelta, timezone
 
 _FULL_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
+# How often subscribed calendar clients should poll the feed. Emitted as both
+# REFRESH-INTERVAL (RFC 7986 / Apple Calendar) and X-PUBLISHED-TTL (Outlook).
+REFRESH_MINUTES = 30
+
+# Calendar reminder setting -> alarm triggers. All-day events start at 00:00, so
+# "-PT15H" fires at 09:00 the day before and "PT9H" at 09:00 on release day.
+ALLOWED_REMINDER_SETTINGS = ("none", "day_before", "release_day", "both")
+REMINDER_TRIGGERS = {
+    "day_before": "-PT15H",
+    "release_day": "PT9H",
+}
+
 _SOURCE_LABELS = {
     "musicbrainz": "MusicBrainz",
     "itunes": "Apple Music",
@@ -90,18 +102,44 @@ def _valid_day(value: str) -> date | None:
         return None
 
 
-def build_ics(
+def reminders_for_setting(value: str) -> list[str]:
+    """Turn the stored calendar_reminder setting into alarm names."""
+    value = (value or "none").strip().lower()
+    if value == "both":
+        return ["day_before", "release_day"]
+    if value in ("day_before", "release_day"):
+        return [value]
+    return []
+
+
+def partition_releases(
     releases: list[dict],
-    calendar_name: str = "Music Release Tracker — Upcoming",
-) -> str:
-    """Return an .ics document with one all-day event per full-date release."""
-    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+) -> tuple[list[tuple[date, dict]], list[dict]]:
+    """Split releases into full-date events and skipped partial/unknown dates."""
     events: list[tuple[date, dict]] = []
+    skipped: list[dict] = []
     for row in releases:
         day = _valid_day(row.get("release_date") or "")
         if day is not None:
             events.append((day, row))
+        else:
+            skipped.append(row)
     events.sort(key=lambda item: (item[0], (item[1].get("artist_name") or "").lower()))
+    return events, skipped
+
+
+def build_ics(
+    releases: list[dict],
+    calendar_name: str = "Music Release Tracker — Upcoming",
+    reminders: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """Return an .ics document with one all-day event per full-date release."""
+    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    events, _skipped = partition_releases(releases)
+    active_reminders = [
+        reminder for reminder in (reminders or [])
+        if reminder in REMINDER_TRIGGERS
+    ]
 
     lines = [
         "BEGIN:VCALENDAR",
@@ -110,6 +148,9 @@ def build_ics(
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         f"X-WR-CALNAME:{_escape_text(calendar_name)}",
+        "X-WR-CALDESC:Upcoming music releases tracked in Music Release Tracker",
+        f"REFRESH-INTERVAL;VALUE=DURATION:PT{REFRESH_MINUTES}M",
+        f"X-PUBLISHED-TTL:PT{REFRESH_MINUTES}M",
     ]
 
     for day, row in events:
@@ -143,8 +184,17 @@ def build_ics(
         lines.extend([
             "CATEGORIES:Music Release",
             "TRANSP:TRANSPARENT",
-            "END:VEVENT",
         ])
+        alarm_desc = "New release: " + summary
+        for reminder in active_reminders:
+            lines.extend([
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{_escape_text(alarm_desc)}",
+                f"TRIGGER:{REMINDER_TRIGGERS[reminder]}",
+                "END:VALARM",
+            ])
+        lines.append("END:VEVENT")
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(_fold(line) for line in lines) + "\r\n"

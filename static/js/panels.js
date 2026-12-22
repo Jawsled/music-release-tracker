@@ -167,9 +167,14 @@ document.addEventListener("click", e => {
 
 async function loadSettings() {
   const currentPortEl = document.getElementById("setting-port-current");
+  // Calendar settings are parked while CALENDAR_ENABLED (feed.js) is false.
+  const calSection = document.getElementById("settings-calendar-section");
+  if (calSection) calSection.style.display = CALENDAR_ENABLED ? "" : "none";
   if (currentPortEl) currentPortEl.textContent = window.location.port || window.location.host;
+  let loadedSettings = null;
   try {
     const settings = await api("/api/settings");
+    loadedSettings = settings;
     // Default: MB/iTunes/SoundCloud enabled, Bandcamp opt-in (off), dedup off
     document.getElementById("source-musicbrainz").checked = settings.source_musicbrainz !== "0";
     document.getElementById("source-itunes").checked = settings.source_itunes !== "0";
@@ -177,9 +182,16 @@ async function loadSettings() {
     document.getElementById("source-soundcloud").checked = settings.source_soundcloud !== "0";
     document.getElementById("setting-startup-refresh").checked = settings.startup_refresh === "1";
     document.getElementById("setting-startup-dedup").checked = settings.startup_dedup === "1";
+    document.getElementById("setting-startup-artist-all").checked = settings.startup_artist_filter !== "favorites";
+    document.getElementById("setting-startup-artist-favorites").checked = settings.startup_artist_filter === "favorites";
     document.getElementById("setting-dedup-date-window").value =
       normalizeDedupDateWindow(settings.dedup_date_window);
     document.getElementById("setting-port").value = normalizePort(settings.port);
+    const calendarReminder = settings.calendar_reminder || "none";
+    document.getElementById("setting-cal-reminder-day-before").checked =
+      calendarReminder === "day_before" || calendarReminder === "both";
+    document.getElementById("setting-cal-reminder-release-day").checked =
+      calendarReminder === "release_day" || calendarReminder === "both";
   } catch {
     // On error, default to the same initial state as a fresh install
     document.getElementById("source-musicbrainz").checked = true;
@@ -188,9 +200,14 @@ async function loadSettings() {
     document.getElementById("source-soundcloud").checked = true;
     document.getElementById("setting-startup-refresh").checked = false;
     document.getElementById("setting-startup-dedup").checked = false;
+    document.getElementById("setting-startup-artist-all").checked = true;
+    document.getElementById("setting-startup-artist-favorites").checked = false;
     document.getElementById("setting-dedup-date-window").value = DEDUP_DATE_WINDOW_DEFAULT;
     document.getElementById("setting-port").value = PORT_DEFAULT;
+    document.getElementById("setting-cal-reminder-day-before").checked = false;
+    document.getElementById("setting-cal-reminder-release-day").checked = false;
   }
+  await loadThemeSettings(loadedSettings || undefined);
   loadDedupRules();
   loadExplicitMap();
 }
@@ -378,6 +395,15 @@ async function saveSettings(auto = false) {
   const portEl = document.getElementById("setting-port");
   const port = normalizePort(portEl.value);
   portEl.value = String(port);
+  const reminderDayBefore = document.getElementById("setting-cal-reminder-day-before").checked;
+  const reminderReleaseDay = document.getElementById("setting-cal-reminder-release-day").checked;
+  const calendarReminder = reminderDayBefore && reminderReleaseDay
+    ? "both"
+    : reminderDayBefore
+      ? "day_before"
+      : reminderReleaseDay
+        ? "release_day"
+        : "none";
   const settings = {
     source_musicbrainz: document.getElementById("source-musicbrainz").checked ? "1" : "0",
     source_itunes: document.getElementById("source-itunes").checked ? "1" : "0",
@@ -385,8 +411,10 @@ async function saveSettings(auto = false) {
     source_soundcloud: document.getElementById("source-soundcloud").checked ? "1" : "0",
     startup_refresh: document.getElementById("setting-startup-refresh").checked ? "1" : "0",
     startup_dedup: document.getElementById("setting-startup-dedup").checked ? "1" : "0",
+    startup_artist_filter: document.getElementById("setting-startup-artist-favorites").checked ? "favorites" : "all",
     dedup_date_window: String(dateWindow),
     port: String(port),
+    calendar_reminder: calendarReminder,
   };
 
   try {
@@ -426,4 +454,3 @@ async function runDedup() {
     status.className = "settings-status error";
   }
 }
-

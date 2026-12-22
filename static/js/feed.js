@@ -1,10 +1,16 @@
 // --- Feed Tab ---
 const ALL_RELEASE_TYPES = ["Album", "EP", "Single", "Other"];
+// Calendar (.ics subscribe / per-release download / reminders) is parked:
+// the backend and UI code are kept but every entry point is hidden while this
+// is false. Flip to true to restore the feature without code changes.
+const CALENDAR_ENABLED = false;
 let activeArtistFilterId = "";   // selected artist ID (empty = all)
 let activeTypeFilters = [...ALL_RELEASE_TYPES];  // multi-select release types (empty = all)
 let activeFeedQuery = "";        // free-text search (title or artist)
 let activeWhenFilter = "";       // "" | "upcoming" | "month"
 let activeSort = "date";         // "date" | "recent" | "artist"
+let activeSourceFilter = "";     // "" | "musicbrainz" | "itunes" | "bandcamp" | "soundcloud"
+const ALL_SOURCES = ["musicbrainz", "itunes", "bandcamp", "soundcloud"];
 const filterUnseen = document.getElementById("filter-unseen");
 const releaseList = document.getElementById("release-list");
 const unseenBadge = document.getElementById("unseen-badge");
@@ -15,6 +21,7 @@ const filterArtistBtn = document.getElementById("filter-artist-btn");
 const feedSearchInput = document.getElementById("feed-search-input");
 const feedSearchClear = document.getElementById("feed-search-clear");
 const feedSortSelect = document.getElementById("feed-sort");
+const feedSourceSelect = document.getElementById("feed-source-filter");
 
 filterUnseen.addEventListener("change", () => {
   updateResetFiltersBtn();
@@ -47,6 +54,15 @@ if (feedSortSelect) {
     applyFeedFilterChange();
   });
 }
+if (feedSourceSelect) {
+  feedSourceSelect.addEventListener("change", () => {
+    activeSourceFilter = ALL_SOURCES.includes(feedSourceSelect.value)
+      ? feedSourceSelect.value
+      : "";
+    updateResetFiltersBtn();
+    applyFeedFilterChange();
+  });
+}
 
 // --- Feed filter persistence ---
 // Filters survive a reload (same localStorage pattern as the search-source and
@@ -59,7 +75,9 @@ const FEED_FILTERS_KEY = "mrt_feed_filters";
 function saveFeedFilters() {
   try {
     let artistName = "";
-    if (activeArtistFilterId) {
+    if (activeArtistFilterId === "favorites") {
+      artistName = "Favourites";
+    } else if (activeArtistFilterId) {
       artistName = _getArtistName(activeArtistFilterId) || "";
       if (!artistName) {
         const prev = JSON.parse(localStorage.getItem(FEED_FILTERS_KEY) || "null");
@@ -77,6 +95,7 @@ function saveFeedFilters() {
       hidden: !!(hiddenEl && hiddenEl.checked),
       q: activeFeedQuery,
       when: activeWhenFilter,
+      source: activeSourceFilter,
       sort: activeSort,
     }));
   } catch { /* storage unavailable - filters just won't persist */ }
@@ -96,6 +115,7 @@ function restoreFeedFilters() {
   const hiddenEl = document.getElementById("filter-hidden");
   if (hiddenEl) hiddenEl.checked = !!saved.hidden;
   filterUnseen.checked = !!saved.unseen;
+  activeSourceFilter = ALL_SOURCES.includes(saved.source) ? saved.source : "";
   activeFeedQuery = typeof saved.q === "string" ? saved.q.slice(0, 120) : "";
   activeWhenFilter = saved.when === "upcoming" || saved.when === "month" ? saved.when : "";
   activeSort = ["date", "recent", "artist"].includes(saved.sort) ? saved.sort : "date";
@@ -116,6 +136,24 @@ function restoreFeedFilters() {
   _syncFeedNavLink();
 }
 
+// Startup landing preference: when the setting is "favorites" and neither a
+// saved filter nor a URL artist param picked one, start on Favourites.
+async function applyStartupArtistFilter() {
+  if (activeArtistFilterId) return;
+  if (/[?&]artist=/.test(window.location.hash || "")) return;
+  try {
+    const settings = await api("/api/settings");
+    if (settings.startup_artist_filter === "favorites") {
+      activeArtistFilterId = "favorites";
+      filterArtistBtn.textContent = "Favourites";
+      filterArtistBtn.title = "Favourites";
+      filterArtistBtn.dataset.artistId = "favorites";
+      _updateCheckBtn();
+      updateResetFiltersBtn();
+    }
+  } catch { /* settings unavailable — start on All Artists */ }
+}
+
 // --- Feed filters <-> URL ---
 // The current filter state as a hash, e.g. "#/feed?artist=5&type=Album&unseen=1".
 // Default values are omitted so the plain feed stays at "#/feed".
@@ -128,6 +166,7 @@ function feedFilterHash() {
   if (filterUnseen.checked) params.set("unseen", "1");
   const hiddenEl = document.getElementById("filter-hidden");
   if (hiddenEl && hiddenEl.checked) params.set("hidden", "1");
+  if (activeSourceFilter) params.set("source", activeSourceFilter);
   if (activeFeedQuery) params.set("q", activeFeedQuery);
   if (activeWhenFilter) params.set("when", activeWhenFilter);
   if (activeSort !== "date") params.set("sort", activeSort);
@@ -158,7 +197,10 @@ function applyFeedFiltersFromParams(params) {
 
   filterUnseen.checked = params.get("unseen") === "1";
   const hiddenEl = document.getElementById("filter-hidden");
-  if (hiddenEl) hiddenEl.checked = params.get("hidden") === "1";
+  const hiddenOn = params.get("hidden") === "1";
+  if (hiddenEl) hiddenEl.checked = hiddenOn;
+  const sourceParam = (params.get("source") || "").toLowerCase();
+  activeSourceFilter = ALL_SOURCES.includes(sourceParam) ? sourceParam : "";
   activeFeedQuery = (params.get("q") || "").trim().slice(0, 120);
   const whenParam = params.get("when");
   activeWhenFilter = whenParam === "upcoming" || whenParam === "month" ? whenParam : "";
@@ -175,6 +217,9 @@ function applyFeedFiltersFromParams(params) {
   if (!activeArtistFilterId) {
     filterArtistBtn.textContent = "All Artists";
     filterArtistBtn.title = "";
+  } else if (activeArtistFilterId === "favorites") {
+    filterArtistBtn.textContent = "Favourites";
+    filterArtistBtn.title = "Favourites";
   } else {
     const name = _getArtistName(activeArtistFilterId);
     if (name) {
@@ -202,12 +247,14 @@ function _syncFeedControls(forceSearch = false) {
     feedSearchClear.classList.toggle("hidden", !(feedSearchInput && feedSearchInput.value));
   }
   if (feedSortSelect) feedSortSelect.value = activeSort;
+  if (feedSourceSelect) feedSourceSelect.value = activeSourceFilter;
   document.querySelectorAll(".date-chips .chip").forEach(c => {
     const on = c.dataset.when === activeWhenFilter;
     c.classList.toggle("active", on);
     c.setAttribute("aria-pressed", on ? "true" : "false");
   });
   _updateCalendarLink();
+  _renderActiveFilterChips();
 }
 
 // Push the current filter state to the URL after a user action. When the feed
@@ -219,6 +266,8 @@ function applyFeedFilterChange({ navigate = true } = {}) {
     clearTimeout(_feedSearchDebounce);
     _feedSearchDebounce = null;
   }
+  if (!ALL_SOURCES.includes(activeSourceFilter)) activeSourceFilter = "";
+  updateResetFiltersBtn();
   const hash = feedFilterHash();
   const onFeed = parseHash().route === "feed";
   _syncFeedNavLink();
@@ -239,9 +288,17 @@ function _getArtistName(id) {
   return a ? a.name : null;
 }
 
+function _artistFilterLabel(id) {
+  if (!id) return "All Artists";
+  if (id === "favorites") return "Favourites";
+  return _getArtistName(id) || "All Artists";
+}
+
 function _updateCheckBtn() {
   if (!scanRunning) {
-    if (activeArtistFilterId) {
+    if (activeArtistFilterId === "favorites") {
+      checkBtn.textContent = "Check Favourites";
+    } else if (activeArtistFilterId) {
       const name = _getArtistName(activeArtistFilterId);
       checkBtn.textContent = name ? `Check ${name}` : "Check All Artists";
     } else {
@@ -257,12 +314,13 @@ async function _refreshArtistsCache() {
     // A restored/selected artist filter must point at a real artist. Refresh
     // its label once names are known, and drop it if that artist was untracked
     // in another tab or a previous session.
-    if (activeArtistFilterId) {
+    if (activeArtistFilterId && activeArtistFilterId !== "favorites") {
       const match = _artistsCache.find(a => String(a.id) === String(activeArtistFilterId));
       if (match) {
         filterArtistBtn.textContent = match.name;
         filterArtistBtn.title = match.name;
         filterArtistBtn.dataset.artistId = activeArtistFilterId;
+        _renderActiveFilterChips();
       } else if (_artistsCache.length) {
         activeArtistFilterId = "";
         filterArtistBtn.dataset.artistId = "";
@@ -335,6 +393,11 @@ const ACTIONS = {
   "reset-filters": () => resetFilters(),
   "toggle-when": el => toggleWhen(el),
   "clear-feed-search": () => clearFeedSearch(),
+  "remove-filter": el => removeActiveFilter(el.dataset.filter || ""),
+  "toggle-feed-filters": () => toggleFeedFilters(),
+  "close-feed-filters": () => closeFeedFilters({ restoreFocus: true }),
+  "open-calendar-modal": el => { if (CALENDAR_ENABLED && typeof openCalendarModal === "function") openCalendarModal(el); },
+  "close-calendar-modal": () => { if (typeof closeCalendarModal === "function") closeCalendarModal(); },
   "retry-load-releases": () => loadReleases(),
   "show-scan-progress": () => showScanProgress(),
   "toggle-tracklist": el => toggleTracklist(el),
@@ -361,6 +424,7 @@ const ACTIONS = {
   "edit-disambiguation": el => editDisambiguation(Number(el.dataset.id), el),
   "confirm-remove": el => confirmRemoveArtist(Number(el.dataset.id), el),
   "toggle-archive": el => requestArchiveArtist(Number(el.dataset.id), el.dataset.archived === "1", el),
+  "toggle-favorite": el => requestFavoriteArtist(Number(el.dataset.id), el.dataset.favorite === "1", el),
   "confirm-unlink": el => confirmUnlinkArtist(Number(el.dataset.id), el.dataset.source, el),
   "do-remove-artist": el => doRemoveArtist(Number(el.dataset.id)),
   "do-unlink-artist": el => doUnlinkArtist(Number(el.dataset.id), el.dataset.source),
@@ -418,19 +482,16 @@ document.addEventListener("click", e => {
   // Only the innermost action fires, so a button inside a card never also
   // toggles the card.
   const el = e.target.closest("[data-action]");
-  if (!el) return;
-  const action = ACTIONS[el.dataset.action];
-  if (action) action(el, e);
-});
-
-// Keyboard activation for the card body (role="button"). Real <button>
-// elements already raise a click on Enter/Space, so they are excluded here to
-// avoid toggling twice.
-document.addEventListener("keydown", e => {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  const el = e.target.closest('[data-action][role="button"]');
-  if (!el) return;
-  e.preventDefault();
+  if (!el) {
+    // Pointer convenience only: clicking empty space on an expandable card
+    // toggles its tracklist. Keyboard/screen-reader users use the explicit
+    // Tracklist/Stream buttons instead — the card itself is not interactive.
+    const card = e.target.closest(".release-card.expandable");
+    if (card && !e.target.closest("a, button, input, select, textarea")) {
+      toggleTracklist(card);
+    }
+    return;
+  }
   const action = ACTIONS[el.dataset.action];
   if (action) action(el, e);
 });
@@ -526,6 +587,7 @@ document.addEventListener("keydown", e => {
     if (typeof trackedDropdownMenu !== "undefined" && trackedDropdownMenu && !trackedDropdownMenu.classList.contains("hidden")) closeTrackedDropdown();
     if (typeof linkSourceModal !== "undefined" && !linkSourceModal.classList.contains("hidden")) closeLinkSourceModal();
     if (!checkPopup.classList.contains("hidden")) closeCheckPopup();
+    if (_isFeedFilterSheetOpen()) closeFeedFilters({ restoreFocus: true });
     if (!logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden")) closeSidePanels();
     const srcMenu = document.getElementById("search-source-menu");
     if (srcMenu && !srcMenu.classList.contains("hidden")) closeSearchSourceMenu();
@@ -548,7 +610,7 @@ function renderArtistDropdown() {
   const data = _artistsCache || [];
   const filtered = q ? data.filter(a => a.name.toLowerCase().includes(q)) : data;
 
-  _dropdownItems = [{ id: "", name: "All Artists" }, ...filtered.map(a => ({ id: String(a.id), name: a.name }))];
+  _dropdownItems = [{ id: "", name: "All Artists" }, { id: "favorites", name: "Favourites" }, ...filtered.map(a => ({ id: String(a.id), name: a.name }))];
   _dropdownFocusIdx = _dropdownItems.findIndex(x => x.id === (activeArtistFilterId || ""));
   if (_dropdownFocusIdx < 0) _dropdownFocusIdx = 0;
 
@@ -556,9 +618,10 @@ function renderArtistDropdown() {
   if (countEl) countEl.textContent = filtered.length ? `${filtered.length} of ${data.length}` : (data.length ? "No matches" : "No artists tracked");
 
   let html = `<div class="dropdown-item ${!activeArtistFilterId ? 'active' : ''}" role="option" data-idx="0"${dataAttrs({ action: "select-artist", id: "" })}><em>All Artists</em></div>`;
+  html += `<div class="dropdown-item ${activeArtistFilterId === 'favorites' ? 'active' : ''}" role="option" data-idx="1"${dataAttrs({ action: "select-artist", id: "favorites" })} title="Favourites">★ Favourites</div>`;
   filtered.forEach((a, i) => {
     const activeClass = String(a.id) === String(activeArtistFilterId) ? " active" : "";
-    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 1}"${dataAttrs({ action: "select-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
+    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 2}"${dataAttrs({ action: "select-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
   });
   artistDropdownList.innerHTML = html || '<p class="status-msg">No artists tracked yet.</p>';
 }
@@ -589,6 +652,9 @@ function selectArtist(id, name) {
   if (!activeArtistFilterId) {
     filterArtistBtn.textContent = "All Artists";
     filterArtistBtn.title = "";
+  } else if (activeArtistFilterId === "favorites") {
+    filterArtistBtn.textContent = "Favourites";
+    filterArtistBtn.title = "Favourites";
   } else {
     // `name` comes from the clicked control (e.g. a release card) and covers
     // artists that are not in the tracked-artists cache.
@@ -622,6 +688,9 @@ function _updateTrackedBtn() {
   if (!activeTrackedFilterId) {
     filterTrackedBtn.textContent = _trackedAllLabel();
     filterTrackedBtn.title = "";
+  } else if (activeTrackedFilterId === "favorites") {
+    filterTrackedBtn.textContent = "Favourites";
+    filterTrackedBtn.title = "Favourites";
   } else {
     const a = _trackedArtists.find(x => String(x.id) === String(activeTrackedFilterId));
     filterTrackedBtn.textContent = a ? a.name : _trackedAllLabel();
@@ -658,7 +727,7 @@ function renderTrackedDropdown() {
   const data = _trackedArtists || [];
   const filtered = q ? data.filter(a => a.name.toLowerCase().includes(q)) : data;
 
-  _trackedItems = [{ id: "", name: _trackedAllLabel() }, ...filtered.map(a => ({ id: String(a.id), name: a.name }))];
+  _trackedItems = [{ id: "", name: _trackedAllLabel() }, { id: "favorites", name: "Favourites" }, ...filtered.map(a => ({ id: String(a.id), name: a.name }))];
   _trackedFocusIdx = _trackedItems.findIndex(x => x.id === (activeTrackedFilterId || ""));
   if (_trackedFocusIdx < 0) _trackedFocusIdx = 0;
 
@@ -666,9 +735,10 @@ function renderTrackedDropdown() {
   if (countEl) countEl.textContent = filtered.length ? `${filtered.length} of ${data.length}` : (data.length ? "No matches" : "No artists tracked");
 
   let html = `<div class="dropdown-item ${!activeTrackedFilterId ? 'active' : ''}" role="option" data-idx="0"${dataAttrs({ action: "select-tracked-artist", id: "" })}><em>${esc(_trackedAllLabel())}</em></div>`;
+  html += `<div class="dropdown-item ${activeTrackedFilterId === 'favorites' ? 'active' : ''}" role="option" data-idx="1"${dataAttrs({ action: "select-tracked-artist", id: "favorites" })} title="Favourites">★ Favourites</div>`;
   filtered.forEach((a, i) => {
     const activeClass = String(a.id) === String(activeTrackedFilterId) ? " active" : "";
-    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 1}"${dataAttrs({ action: "select-tracked-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
+    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 2}"${dataAttrs({ action: "select-tracked-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
   });
   trackedDropdownList.innerHTML = html || '<p class="status-msg">No artists tracked yet.</p>';
 }
@@ -700,13 +770,17 @@ function selectTrackedArtist(id) {
 }
 
 function renderTrackedArtists() {
-  const visible = activeTrackedFilterId
-    ? _trackedArtists.filter(a => String(a.id) === String(activeTrackedFilterId))
-    : _trackedArtists;
+  const visible = activeTrackedFilterId === "favorites"
+    ? _trackedArtists.filter(a => a.favorite)
+    : activeTrackedFilterId
+      ? _trackedArtists.filter(a => String(a.id) === String(activeTrackedFilterId))
+      : _trackedArtists;
   if (!visible.length) {
-    artistListEl.innerHTML = activeTrackedFilterId
-      ? '<div class="empty-wrap"><h3>Artist not found</h3><p>The selected artist is no longer tracked.</p></div>'
-      : '<div class="empty-wrap"><h3>No artists tracked yet</h3><p>Search above or paste a MusicBrainz / Apple Music / Bandcamp / SoundCloud link.</p></div>';
+    artistListEl.innerHTML = activeTrackedFilterId === "favorites"
+      ? '<div class="empty-wrap"><h3>No favourites yet</h3><p>Star an artist from its manage menu to pin it here.</p></div>'
+      : activeTrackedFilterId
+        ? '<div class="empty-wrap"><h3>Artist not found</h3><p>The selected artist is no longer tracked.</p></div>'
+        : '<div class="empty-wrap"><h3>No artists tracked yet</h3><p>Search above or paste a MusicBrainz / Apple Music / Bandcamp / SoundCloud link.</p></div>';
     return;
   }
   artistListEl.innerHTML = visible.map(renderTrackedArtistItem).join("");
@@ -792,15 +866,178 @@ function clearFeedSearch() {
 
 function updateResetFiltersBtn() {
   const btn = document.getElementById("reset-filters-btn");
-  if (!btn) return;
-  const isDefault = !activeArtistFilterId
-    && activeTypeFilters.length === ALL_RELEASE_TYPES.length
-    && !activeFeedQuery
-    && !activeWhenFilter
-    && activeSort === "date"
-    && !filterUnseen.checked
-    && !document.getElementById("filter-hidden").checked;
-  btn.classList.toggle("hidden", isDefault);
+  if (btn) {
+    const isDefault = !activeArtistFilterId
+      && activeTypeFilters.length === ALL_RELEASE_TYPES.length
+      && !activeFeedQuery
+      && !activeWhenFilter
+      && activeSort === "date"
+      && !activeSourceFilter
+      && !filterUnseen.checked
+      && !document.getElementById("filter-hidden").checked;
+    btn.classList.toggle("hidden", isDefault);
+  }
+  _renderActiveFilterChips();
+}
+
+// Removable active-filter chips shown next to the result count. They make the
+// current filter state readable at a glance and let each filter be dropped
+// without hunting for its control (especially on mobile, where secondary
+// filters live in the bottom sheet).
+const TYPE_FILTER_LABELS = { Album: "Albums", EP: "EPs", Single: "Singles", Other: "Others" };
+const SORT_FILTER_LABELS = { recent: "Recently added", artist: "Artist A–Z" };
+
+function _activeMoreFilterCount() {
+  return (activeSourceFilter ? 1 : 0) + (activeSort !== "date" ? 1 : 0);
+}
+
+function _renderActiveFilterChips() {
+  const container = document.getElementById("active-filter-chips");
+  if (container) {
+    const chips = [];
+    if (activeArtistFilterId) {
+      const name = _getArtistName(activeArtistFilterId) || filterArtistBtn.textContent || "Artist";
+      chips.push({ kind: "artist", label: `Artist: ${name}`, title: "Remove artist filter" });
+    }
+    if (activeFeedQuery) {
+      chips.push({ kind: "q", label: `Search: “${activeFeedQuery}”`, title: "Clear search" });
+    }
+    if (activeTypeFilters.length > 0 && activeTypeFilters.length < ALL_RELEASE_TYPES.length) {
+      const names = ALL_RELEASE_TYPES.filter(t => activeTypeFilters.includes(t)).map(t => TYPE_FILTER_LABELS[t] || t);
+      chips.push({
+        kind: "types",
+        label: `${names.length === 1 ? "Type" : "Types"}: ${names.join(", ")}`,
+        title: "Show all release types",
+      });
+    }
+    if (activeWhenFilter === "upcoming") chips.push({ kind: "when", label: "Upcoming", title: "Remove date filter" });
+    else if (activeWhenFilter === "month") chips.push({ kind: "when", label: "This month", title: "Remove date filter" });
+    if (filterUnseen.checked) {
+      chips.push({
+        kind: "unseen",
+        label: "Unseen only",
+        title: "Stop filtering by unseen",
+      });
+    }
+    if (_isHiddenView()) {
+      chips.push({
+        kind: "hidden",
+        label: "Hidden only",
+        title: "Back to visible releases",
+      });
+    }
+    if (activeSourceFilter) {
+      chips.push({ kind: "source", label: `Source: ${sourceLabel(activeSourceFilter)}`, title: "Remove source filter" });
+    }
+    if (activeSort !== "date") {
+      chips.push({ kind: "sort", label: `Sort: ${SORT_FILTER_LABELS[activeSort] || activeSort}`, title: "Reset sort" });
+    }
+    container.innerHTML = chips.map(c =>
+      `<button type="button" class="chip chip-removable"${dataAttrs({ action: "remove-filter", filter: c.kind })} title="${esc(c.title)}" aria-label="${esc(c.title)}: ${esc(c.label)}">${esc(c.label)} <span class="chip-x" aria-hidden="true">✕</span></button>`
+    ).join("");
+  }
+
+  // "Filters" button badge counts the secondary filters kept in the mobile sheet.
+  const moreCount = _activeMoreFilterCount();
+  const badge = document.getElementById("feed-filters-count");
+  if (badge) {
+    badge.textContent = String(moreCount);
+    badge.classList.toggle("hidden", moreCount === 0);
+  }
+  if (feedFiltersToggle) feedFiltersToggle.classList.toggle("has-active", moreCount > 0);
+}
+
+function removeActiveFilter(kind) {
+  switch (kind) {
+    case "artist":
+      activeArtistFilterId = "";
+      filterArtistBtn.dataset.artistId = "";
+      filterArtistBtn.textContent = "All Artists";
+      filterArtistBtn.title = "";
+      _updateCheckBtn();
+      break;
+    case "q":
+      activeFeedQuery = "";
+      if (feedSearchInput) feedSearchInput.value = "";
+      if (feedSearchClear) feedSearchClear.classList.add("hidden");
+      break;
+    case "types":
+      activeTypeFilters = [...ALL_RELEASE_TYPES];
+      document.querySelectorAll(".type-chips .chip").forEach(c => {
+        c.classList.add("active");
+        c.setAttribute("aria-pressed", "true");
+      });
+      break;
+    case "when":
+      activeWhenFilter = "";
+      break;
+    case "unseen":
+      filterUnseen.checked = false;
+      break;
+    case "hidden": {
+      const hiddenEl = document.getElementById("filter-hidden");
+      if (hiddenEl) hiddenEl.checked = false;
+      break;
+    }
+    case "source":
+      activeSourceFilter = "";
+      break;
+    case "sort":
+      activeSort = "date";
+      break;
+    default:
+      return;
+  }
+  _syncFeedControls(true);
+  _updateCheckBtn();
+  updateResetFiltersBtn();
+  applyFeedFilterChange();
+}
+
+// --- Mobile filter bottom sheet (secondary filters: source + sort) ---
+const feedFiltersToggle = document.getElementById("feed-filters-toggle");
+const feedFilterSheet = document.getElementById("feed-filter-sheet");
+const feedFilterScrim = document.getElementById("feed-filter-scrim");
+
+function _isFeedFilterSheetOpen() {
+  return !!(feedFilterSheet && feedFilterSheet.classList.contains("open"));
+}
+
+function openFeedFilters() {
+  if (!feedFilterSheet) return;
+  feedFilterSheet.classList.add("open");
+  if (feedFilterScrim) feedFilterScrim.classList.remove("hidden");
+  if (feedFiltersToggle) feedFiltersToggle.setAttribute("aria-expanded", "true");
+  document.body.classList.add("feed-filters-open");
+  // Wait for the opening class to style the sheet (it is visibility:hidden
+  // while closed) before moving focus into it.
+  requestAnimationFrame(() => {
+    if (!_isFeedFilterSheetOpen()) return;
+    const firstSelect = feedFilterSheet.querySelector("select");
+    if (firstSelect) firstSelect.focus();
+  });
+}
+
+function closeFeedFilters({ restoreFocus = false } = {}) {
+  if (!feedFilterSheet) return;
+  const wasOpen = feedFilterSheet.classList.contains("open");
+  feedFilterSheet.classList.remove("open");
+  if (feedFilterScrim) feedFilterScrim.classList.add("hidden");
+  if (feedFiltersToggle) feedFiltersToggle.setAttribute("aria-expanded", "false");
+  document.body.classList.remove("feed-filters-open");
+  if (wasOpen && restoreFocus && feedFiltersToggle) feedFiltersToggle.focus();
+}
+
+function toggleFeedFilters() {
+  if (_isFeedFilterSheetOpen()) closeFeedFilters({ restoreFocus: true });
+  else openFeedFilters();
+}
+
+if (window.matchMedia) {
+  const _sheetMq = window.matchMedia("(max-width: 760px)");
+  const _onSheetMqChange = e => { if (!e.matches) closeFeedFilters(); };
+  if (_sheetMq.addEventListener) _sheetMq.addEventListener("change", _onSheetMqChange);
+  else if (_sheetMq.addListener) _sheetMq.addListener(_onSheetMqChange);
 }
 
 function resetFilters() {
@@ -815,6 +1052,7 @@ function resetFilters() {
   activeFeedQuery = "";
   activeWhenFilter = "";
   activeSort = "date";
+  activeSourceFilter = "";
   _syncFeedControls(true);
   _updateCheckBtn();
   updateResetFiltersBtn();
@@ -832,9 +1070,20 @@ let _releaseLoadingMore = false;
 let _releaseRequestSeq = 0;     // guards against stale responses after a filter change
 let _releaseObserver = null;
 
+function _fmtCount(value) {
+  const n = Number(value || 0);
+  return Number.isFinite(n) ? n.toLocaleString() : "0";
+}
+
+function _isHiddenView() {
+  const hiddenEl = document.getElementById("filter-hidden");
+  return !!(hiddenEl && hiddenEl.checked);
+}
+
 function _releaseFilterParams() {
   const params = new URLSearchParams();
-  if (activeArtistFilterId) params.set("artist_id", activeArtistFilterId);
+  if (activeArtistFilterId === "favorites") params.set("favorites", "1");
+  else if (activeArtistFilterId) params.set("artist_id", activeArtistFilterId);
   // Send selected types as comma-separated; empty means "all"
   if (activeTypeFilters.length > 0 && activeTypeFilters.length < 4) {
     params.set("type", activeTypeFilters.join(","));
@@ -843,24 +1092,46 @@ function _releaseFilterParams() {
   if (document.getElementById("filter-hidden").checked) params.set("hidden_only", "true");
   if (activeFeedQuery) params.set("q", activeFeedQuery);
   if (activeWhenFilter) params.set("when", activeWhenFilter);
+  if (activeSourceFilter) params.set("source", activeSourceFilter);
   if (activeSort !== "date") params.set("sort", activeSort);
   return params;
+}
+
+// Shared with the calendar modal (.ics feed and /api/calendar/info): the
+// calendar always covers upcoming visible releases matching artist, type,
+// search and source filters.
+function getCalendarFilterParams() {
+  const params = new URLSearchParams();
+  if (activeArtistFilterId === "favorites") params.set("favorites", "1");
+  else if (activeArtistFilterId) params.set("artist_id", activeArtistFilterId);
+  if (activeTypeFilters.length > 0 && activeTypeFilters.length < ALL_RELEASE_TYPES.length) {
+    params.set("type", activeTypeFilters.join(","));
+  }
+  if (activeFeedQuery) params.set("q", activeFeedQuery);
+  if (activeSourceFilter) params.set("source", activeSourceFilter);
+  return params;
+}
+
+function _updateResultCount() {
+  const el = document.getElementById("feed-result-count");
+  if (!el) return;
+  if (_releaseTotal <= 0) {
+    el.textContent = "";
+    return;
+  }
+  const scope = _isHiddenView() ? "hidden " : "";
+  const noun = _releaseTotal === 1 ? "release" : "releases";
+  el.textContent = `${_fmtCount(_releaseTotal)} ${scope}${noun}`;
 }
 
 function _updateCalendarLink() {
   const link = document.getElementById("calendar-export-link");
   if (!link) return;
-  const params = new URLSearchParams();
-  if (activeArtistFilterId) params.set("artist_id", activeArtistFilterId);
-  if (activeTypeFilters.length > 0 && activeTypeFilters.length < ALL_RELEASE_TYPES.length) {
-    params.set("type", activeTypeFilters.join(","));
-  }
-  if (activeFeedQuery) params.set("q", activeFeedQuery);
-  const qs = params.toString();
-  link.href = `/api/calendar.ics${qs ? `?${qs}` : ""}`;
+  if (!CALENDAR_ENABLED) { link.style.display = "none"; return; }
+  const qs = getCalendarFilterParams().toString();
   link.title = qs
-    ? "Download upcoming releases matching the current artist, type and search filters as an .ics calendar file"
-    : "Download all upcoming releases as an .ics calendar file";
+    ? "Subscribe to or download upcoming releases matching the current artist, type, search and source filters as an .ics calendar"
+    : "Subscribe to or download all upcoming releases as an .ics calendar";
 }
 
 function _releaseEmptyStateHTML() {
@@ -874,7 +1145,7 @@ function _releaseEmptyStateHTML() {
   if (filterUnseen.checked) {
     return `<div class="empty-wrap"><h3>You're all caught up</h3><p>No unseen releases match your filters.</p><button class="link-btn"${dataAttrs({ action: "show-all-releases" })}>Show all releases</button></div>`;
   }
-  if (activeArtistFilterId || activeTypeFilters.length < 4 || activeWhenFilter) {
+  if (activeArtistFilterId || activeTypeFilters.length < 4 || activeWhenFilter || activeSourceFilter) {
     return `<div class="empty-wrap"><h3>No matches</h3><p>Nothing matches the current filters.</p><button class="link-btn"${dataAttrs({ action: "reset-filters" })}>Reset filters</button></div>`;
   }
   return '<p class="empty-state">No releases yet. Check your artists for new releases.</p>';
@@ -1158,6 +1429,7 @@ async function _loadMoreReleases() {
     const current = document.getElementById("release-sentinel");
     if (current) current.insertAdjacentHTML("beforebegin", cardsHtml);
     else releaseList.insertAdjacentHTML("beforeend", cardsHtml);
+    _updateResultCount();
 
     if (!_releaseCursor || _releaseLoaded >= _releaseTotal) {
       _teardownReleaseObserver();
@@ -1176,9 +1448,14 @@ async function _loadMoreReleases() {
   }
 }
 
+function _normalizeFilterState() {
+  if (!ALL_SOURCES.includes(activeSourceFilter)) activeSourceFilter = "";
+}
+
 async function loadReleases() {
   // Any filter change funnels through here, so this is the one place that has
   // to persist the current filter state.
+  _normalizeFilterState();
   saveFeedFilters();
   // New load: invalidate any in-flight page request and reset paging.
   const seq = ++_releaseRequestSeq;
@@ -1186,6 +1463,7 @@ async function loadReleases() {
   _releaseTotal = 0;
   _releaseLoaded = 0;
   _todayMarkerInserted = false;
+  _updateResultCount();
   _teardownReleaseObserver();
 
   // Skeleton on first load (or when the previous state was empty); keep the
@@ -1214,6 +1492,9 @@ async function loadReleases() {
     if (seq !== _releaseRequestSeq) return;
     releaseList.classList.remove("is-loading");
     releaseList.removeAttribute("aria-busy");
+    _releaseTotal = 0;
+    _releaseLoaded = 0;
+    _updateResultCount();
     releaseList.innerHTML = `<div class="empty-wrap" role="alert"><h3>Couldn't load releases</h3><p>Check that the app is still running, then try again.</p><button class="check-btn"${dataAttrs({ action: "retry-load-releases" })}>Try again</button></div>`;
     return;
   }
@@ -1222,6 +1503,8 @@ async function loadReleases() {
   releaseList.removeAttribute("aria-busy");
 
   if (!releases.length) {
+    _releaseLoaded = 0;
+    _updateResultCount();
     releaseList.innerHTML = _releaseEmptyStateHTML();
     updateUnseenBadge();
     _updateTodayPill();
@@ -1231,6 +1514,7 @@ async function loadReleases() {
   _releaseLoaded = releases.length;
   releaseList.innerHTML = _renderReleaseCards(releases);
   _setupReleaseObserver();
+  _updateResultCount();
   updateUnseenBadge();
   _updateTodayPill();
 }
@@ -1302,10 +1586,11 @@ function hiddenReasonNote(r) {
 function renderReleaseCard(r) {
   const hasTracklist = r.release_type !== "Single";
   const expandable = hasTracklist;
-  // When expandable we inject cardClass via wrapper below; build opening tag accordingly
-  const openTag = expandable
-    ? `<div class="release-card"${dataAttrs({ action: "toggle-tracklist" })} tabindex="0" role="button" aria-expanded="false">`
-    : `<div class="release-card static">`;
+  // The card is a plain container, not a button: it contains real buttons
+  // and links, so making it role="button" would nest interactive elements.
+  // Expansion is exposed via the Tracklist/Stream buttons (aria-expanded);
+  // pointer clicks on empty card space are handled in the click listener.
+  const openTag = `<div class="release-card${expandable ? " expandable" : " static"}">`;
   // Clicking the artist applies the feed's artist filter (instead of leaving
   // the app for MusicBrainz); the filter is encoded in the URL so Back works.
   const artistLink = r.artist_id
@@ -1394,7 +1679,7 @@ function renderReleaseCard(r) {
   // Upcoming (or today's) full-date releases can be saved to a calendar. A
   // plain download link is enough; the document click handler ignores anchors
   // without data-action so it won't also expand the card.
-  const calendarBtn = r.is_visible !== 0
+  const calendarBtn = CALENDAR_ENABLED && r.is_visible !== 0
     && _parseReleaseDate(r.release_date)?.precision === "day"
     && dateSegment >= 0
     ? `<a class="release-cal-link" href="/api/calendar.ics?release_id=${encodeURIComponent(r.id)}" download title="Download this release as a calendar reminder (.ics)" aria-label="Add ${esc(r.title)} to calendar">+ Calendar</a>`
@@ -1414,7 +1699,7 @@ function renderReleaseCard(r) {
             <span class="hint-group">
               ${r.is_visible === 0
                 ? `<button class="expand-btn"${dataAttrs({ action: "unhide-release", id: r.id })} title="Restore to feed">Unhide</button>`
-                : `<button class="hide-btn-inline"${dataAttrs({ action: "hide-release", id: r.id })} title="Hide from feed" aria-label="Hide ${esc(r.title)} from feed">
+                : `<button type="button" class="hide-btn-inline"${dataAttrs({ action: "hide-release", id: r.id })} title="Hide from feed" aria-label="Hide ${esc(r.title)} from feed">
                 <img src="/static/assets/hidden.svg" alt="">
               </button>`}
               ${trackBtn}
@@ -1446,8 +1731,6 @@ const streamingCache = {};
 
 function setCardExpanded(item, kind, isExpanded) {
   if (!item) return;
-  const card = item.querySelector(".release-card");
-  if (card) card.setAttribute("aria-expanded", isExpanded ? "true" : "false");
   item.classList.toggle("expanded", isExpanded);
   item.querySelectorAll(".expand-btn").forEach(b => {
     const isTrack = b.textContent.includes("Tracklist");
@@ -1701,4 +1984,3 @@ function updateUnseenBadge() {
     })
     .catch(() => { /* badge is non-critical */ });
 }
-

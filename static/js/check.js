@@ -280,7 +280,10 @@ function runCheck(skip = 0) {
 
   // Build URL with artist_id if a specific artist is selected
   let url = `/api/check?skip=${skip}`;
-  if (scanArtistFilter) {
+  if (scanArtistFilter === "favorites") {
+    url += `&favorites=1`;
+    checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking Favourites…`;
+  } else if (scanArtistFilter) {
     url += `&artist_id=${scanArtistFilter}`;
     const name = _getArtistName(scanArtistFilter);
     checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking ${esc(name || "")}…`;
@@ -568,6 +571,7 @@ function viewNewResults() {
   closeCheckHistory();
   filterUnseen.checked = true;
   document.getElementById("filter-hidden").checked = false;
+  activeSourceFilter = "";
   // Search/date filters could hide the newly found releases; clear them so
   // "View new" always lands on something useful. Artist/type stay selected.
   activeFeedQuery = "";

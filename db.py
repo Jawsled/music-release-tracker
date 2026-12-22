@@ -169,6 +169,7 @@ def init_db():
         "ALTER TABLE artists ADD COLUMN bandcamp_url TEXT",
         "ALTER TABLE artists ADD COLUMN bandcamp_band_id TEXT",
         "ALTER TABLE artists ADD COLUMN archived INTEGER DEFAULT 0",
+        "ALTER TABLE artists ADD COLUMN favorite INTEGER DEFAULT 0",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_id TEXT",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_type TEXT",
     ]
@@ -316,6 +317,7 @@ def _artists_export_payload(artists: list[dict]) -> dict:
                 "bandcamp_url": a.get("bandcamp_url"),
                 "bandcamp_band_id": a.get("bandcamp_band_id"),
                 "archived": bool(a.get("archived")),
+                "favorite": bool(a.get("favorite")),
             }
             for a in artists
         ],
@@ -410,16 +412,17 @@ def add_artist(
     bandcamp_url: str | None = None,
     bandcamp_band_id: str | None = None,
     archived: bool = False,
+    favorite: bool = False,
 ) -> dict:
     conn = get_db()
     cursor = conn.execute(
         "INSERT INTO artists (mbid, name, disambiguation, itunes_artist_id, "
-        "soundcloud_permalink, bandcamp_url, bandcamp_band_id, archived, added_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "soundcloud_permalink, bandcamp_url, bandcamp_band_id, archived, favorite, added_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             mbid, name, disambiguation, itunes_artist_id,
             soundcloud_permalink, bandcamp_url, bandcamp_band_id,
-            1 if archived else 0, _now_iso(),
+            1 if archived else 0, 1 if favorite else 0, _now_iso(),
         ),
     )
     _maybe_commit()
@@ -696,6 +699,18 @@ def set_artist_archived(artist_id: int, archived: bool) -> dict | None:
     return dict(row) if row else None
 
 
+def set_artist_favorite(artist_id: int, favorite: bool) -> dict | None:
+    """Star/unstar an artist (priority group checked first)."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE artists SET favorite = ? WHERE id = ?",
+        (1 if favorite else 0, artist_id),
+    )
+    _maybe_commit()
+    row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    return dict(row) if row else None
+
+
 # --- Releases ---
 
 def _track_titles_json(track_titles: list[str] | None) -> str:
@@ -829,36 +844,89 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _normalize_hidden_reason_filter(value: str) -> str:
+    """Validate the hidden_reason filter; 'unknown' covers legacy/blank rows."""
+    reason = (value or "").strip()
+    if reason == "unknown":
+        return reason
+    if reason in (
+        HIDE_REASON_MANUAL,
+        HIDE_REASON_DEDUP_TITLE,
+        HIDE_REASON_DEDUP_TRACK,
+    ):
+        return reason
+    return ""
+
+
+# Unseen releases dated within this many days (or in the future) count as
+# fresh finds; anything older is treated as backfilled catalogue.
+UNSEEN_RECENT_DAYS = 30
+
+
+def _unseen_bucket_clause(unseen_bucket: str) -> tuple[str, list]:
+    """SQL fragment splitting unseen rows into recent releases vs catalogue."""
+    bucket = (unseen_bucket or "").strip().lower()
+    if bucket not in ("recent", "catalogue"):
+        return "", []
+    cutoff = (date.today() - timedelta(days=UNSEEN_RECENT_DAYS)).isoformat()
+    if bucket == "recent":
+        return "r.release_date >= ?", [cutoff]
+    return (
+        "(r.release_date IS NULL OR r.release_date = '' OR r.release_date < ?)",
+        [cutoff],
+    )
+
+
 def _release_filters(
     artist_id: int | None = None,
     release_type: list[str] | None = None,
     unseen_only: bool = False,
     include_hidden: bool = False,
     hidden_only: bool = False,
+    hidden_reason: str = "",
     q: str = "",
     when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
 ) -> tuple[str, list]:
     """Build the shared WHERE clause + params for release queries.
 
-    Used by both get_releases() (page fetch) and count_releases() so the feed
+    Used by get_releases() (page fetch) and count_releases() so the feed
     total and its rows can never disagree about which releases match.
     """
     where: list[str] = []
     params: list = []
 
-    if hidden_only:
+    reason_filter = _normalize_hidden_reason_filter(hidden_reason)
+    if hidden_only or reason_filter:
         where.append("r.is_visible = 0")
     elif not include_hidden:
         where.append("r.is_visible = 1")
+    if reason_filter == "unknown":
+        where.append("(r.hidden_reason IS NULL OR r.hidden_reason = '')")
+    elif reason_filter:
+        where.append("r.hidden_reason = ?")
+        params.append(reason_filter)
     if artist_id is not None:
         where.append("r.artist_id = ?")
         params.append(artist_id)
+    if favorites_only:
+        where.append("a.favorite = 1")
     if release_type:
         placeholders = ", ".join("?" for _ in release_type)
         where.append(f"r.release_type IN ({placeholders})")
         params.extend(release_type)
     if unseen_only:
         where.append("r.notified = 0")
+        bucket_clause, bucket_params = _unseen_bucket_clause(unseen_bucket)
+        if bucket_clause:
+            where.append(bucket_clause)
+            params.extend(bucket_params)
+    src = (source or "").strip().lower()
+    if src:
+        where.append("r.source = ?")
+        params.append(src)
     query = (q or "").strip()
     if query:
         needle = f"%{_escape_like(query.lower())}%"
@@ -900,17 +968,88 @@ def _legacy_cursor(parts: list[str], today: str) -> list[str] | None:
     return ["date", phase, date_value, time_value, raw_id]
 
 
+def _resolve_survivors(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    """Attach the final visible survivor to hidden rows in place.
+
+    A hidden row's ``duplicate_of`` can itself point at a hidden row (e.g. a
+    SoundCloud album track whose owning album lost the duplicate-title contest
+    to a MusicBrainz copy). Walk the chain until a visible row is reached so
+    the Hidden view can link straight to the copy that is actually in the feed.
+    """
+    hidden_ids = [
+        row["id"]
+        for row in rows
+        if row.get("is_visible") == 0 and row.get("duplicate_of")
+    ]
+    for row in rows:
+        if row.get("is_visible") == 0:
+            row.setdefault("survivor_id", None)
+            row.setdefault("survivor_title", None)
+            row.setdefault("survivor_source", None)
+            row.setdefault("survivor_release_type", None)
+            row.setdefault("survivor_release_date", None)
+    if not hidden_ids:
+        return
+
+    survivors: dict[int, dict] = {}
+    for start in range(0, len(hidden_ids), 400):
+        chunk = hidden_ids[start:start + 400]
+        placeholders = ", ".join("?" for _ in chunk)
+        query = f"""
+            WITH RECURSIVE chain(start_id, node_id, depth) AS (
+                SELECT id, duplicate_of, 1
+                FROM releases
+                WHERE id IN ({placeholders}) AND duplicate_of IS NOT NULL
+                UNION ALL
+                SELECT chain.start_id, r.duplicate_of, chain.depth + 1
+                FROM chain
+                JOIN releases r ON r.id = chain.node_id
+                WHERE r.is_visible = 0
+                  AND r.duplicate_of IS NOT NULL
+                  AND chain.depth < 25
+            )
+            SELECT chain.start_id, chain.depth,
+                   s.id AS survivor_id, s.title AS survivor_title,
+                   s.source AS survivor_source,
+                   s.release_type AS survivor_release_type,
+                   s.release_date AS survivor_release_date
+            FROM chain
+            JOIN releases s ON s.id = chain.node_id
+            WHERE s.is_visible = 1
+            ORDER BY chain.start_id, chain.depth ASC
+        """
+        for res in conn.execute(query, chunk).fetchall():
+            start_id = res["start_id"]
+            if start_id not in survivors:
+                survivors[start_id] = dict(res)
+
+    for row in rows:
+        if row.get("is_visible") != 0:
+            continue
+        found = survivors.get(row["id"])
+        if found:
+            row["survivor_id"] = found["survivor_id"]
+            row["survivor_title"] = found["survivor_title"]
+            row["survivor_source"] = found["survivor_source"]
+            row["survivor_release_type"] = found["survivor_release_type"]
+            row["survivor_release_date"] = found["survivor_release_date"]
+
+
 def get_releases(
     artist_id: int | None = None,
     release_type: list[str] | None = None,
     unseen_only: bool = False,
     include_hidden: bool = False,
     hidden_only: bool = False,
+    hidden_reason: str = "",
     limit: int | None = None,
     cursor: list[str] | None = None,
     sort: str = "date",
     q: str = "",
     when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
 ) -> list[dict]:
     """Fetch releases for the feed.
 
@@ -926,8 +1065,12 @@ def get_releases(
         unseen_only=unseen_only,
         include_hidden=include_hidden,
         hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
         q=q,
         when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites_only,
     )
 
     query = (
@@ -999,7 +1142,10 @@ def get_releases(
         params.append(int(limit))
 
     rows = conn.execute(query, params).fetchall()
-    return [dict(r) for r in rows]
+    results = [dict(r) for r in rows]
+    if any(row.get("is_visible") == 0 for row in results):
+        _resolve_survivors(conn, results)
+    return results
 
 
 def get_visible_release_ids(
@@ -1036,8 +1182,12 @@ def count_releases(
     unseen_only: bool = False,
     include_hidden: bool = False,
     hidden_only: bool = False,
+    hidden_reason: str = "",
     q: str = "",
     when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
 ) -> int:
     """Total releases matching the same filters get_releases() uses."""
     conn = get_db()
@@ -1047,14 +1197,108 @@ def count_releases(
         unseen_only=unseen_only,
         include_hidden=include_hidden,
         hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
         q=q,
         when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites_only,
     )
     row = conn.execute(
         "SELECT COUNT(*) AS c FROM releases r JOIN artists a ON r.artist_id = a.id" + clause,
         params,
     ).fetchone()
     return row["c"] if row else 0
+
+
+def unseen_bucket_counts(
+    artist_id: int | None = None,
+    release_type: list[str] | None = None,
+    hidden_only: bool = False,
+    hidden_reason: str = "",
+    q: str = "",
+    when: str = "",
+    source: str = "",
+    favorites_only: bool = False,
+) -> dict:
+    """Count unseen releases split into recent releases vs older catalogue.
+
+    Mirrors the feed's ``unseen_bucket`` filter so the triage chips can show
+    how many unseen rows each bucket would reveal under the other filters.
+    """
+    conn = get_db()
+    cutoff = (date.today() - timedelta(days=UNSEEN_RECENT_DAYS)).isoformat()
+    clause, params = _release_filters(
+        artist_id=artist_id,
+        release_type=release_type,
+        unseen_only=True,
+        include_hidden=hidden_only,
+        hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
+        q=q,
+        when=when,
+        source=source,
+        favorites_only=favorites_only,
+    )
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "COALESCE(SUM(CASE WHEN r.release_date >= ? THEN 1 ELSE 0 END), 0) AS recent "
+        "FROM releases r JOIN artists a ON r.artist_id = a.id" + clause,
+        [cutoff] + params,
+    ).fetchone()
+    total = row["total"] if row else 0
+    recent = row["recent"] if row else 0
+    return {"all": total, "recent": recent, "catalogue": max(0, total - recent)}
+
+
+def hidden_reason_counts(
+    artist_id: int | None = None,
+    release_type: list[str] | None = None,
+    unseen_only: bool = False,
+    q: str = "",
+    when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
+) -> dict:
+    """Count hidden releases per hidden_reason under the other active filters.
+
+    ``hidden_reason`` is deliberately not applied so every reason chip keeps
+    showing how many hidden rows it would reveal, while artist/type/search/
+    source/date filters do narrow the counts.
+    """
+    conn = get_db()
+    clause, params = _release_filters(
+        artist_id=artist_id,
+        release_type=release_type,
+        unseen_only=unseen_only,
+        hidden_only=True,
+        q=q,
+        when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites_only,
+    )
+    rows = conn.execute(
+        "SELECT COALESCE(r.hidden_reason, '') AS reason, COUNT(*) AS c "
+        "FROM releases r JOIN artists a ON r.artist_id = a.id"
+        + clause
+        + " GROUP BY COALESCE(r.hidden_reason, '')",
+        params,
+    ).fetchall()
+    counts = {
+        "all": 0,
+        "manual": 0,
+        "dedup_title": 0,
+        "dedup_track": 0,
+        "unknown": 0,
+    }
+    for row in rows:
+        reason = row["reason"]
+        key = reason if reason in ("manual", "dedup_title", "dedup_track") else "unknown"
+        counts[key] += row["c"]
+        counts["all"] += row["c"]
+    return counts
 
 
 def mark_release_seen(release_id: int):
@@ -1114,6 +1358,65 @@ def restore_dedup_release(release_id: int):
         (release_id,),
     )
     _maybe_commit()
+
+
+def _unhide_release_ids(conn: sqlite3.Connection, release_ids: list[int]) -> int:
+    """Unhide the given rows with user-preferred semantics; returns count."""
+    ids = sorted({int(i) for i in release_ids if i is not None})
+    updated = 0
+    for start in range(0, len(ids), 900):
+        chunk = ids[start:start + 900]
+        placeholders = ", ".join("?" for _ in chunk)
+        cur = conn.execute(
+            "UPDATE releases SET is_visible = 1, hidden_reason = '', "
+            "duplicate_of = NULL, dedup_ignored = 1 "
+            f"WHERE is_visible = 0 AND id IN ({placeholders})",
+            chunk,
+        )
+        updated += cur.rowcount or 0
+    return updated
+
+
+def unhide_releases_by_ids(release_ids: list[int]) -> int:
+    """Bulk-unhide specific releases (same effect as clicking Unhide)."""
+    conn = get_db()
+    updated = _unhide_release_ids(conn, release_ids or [])
+    if updated:
+        _maybe_commit()
+    return updated
+
+
+def unhide_releases_matching(
+    artist_id: int | None = None,
+    release_type: list[str] | None = None,
+    unseen_only: bool = False,
+    hidden_reason: str = "",
+    q: str = "",
+    when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+) -> int:
+    """Bulk-unhide every hidden release matching the current hidden filters."""
+    conn = get_db()
+    clause, params = _release_filters(
+        artist_id=artist_id,
+        release_type=release_type,
+        unseen_only=unseen_only,
+        hidden_only=True,
+        hidden_reason=hidden_reason,
+        q=q,
+        when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+    )
+    rows = conn.execute(
+        "SELECT r.id FROM releases r JOIN artists a ON r.artist_id = a.id" + clause,
+        params,
+    ).fetchall()
+    updated = _unhide_release_ids(conn, [row["id"] for row in rows])
+    if updated:
+        _maybe_commit()
+    return updated
 
 
 # Source preference when choosing which copy of a duplicate survives.

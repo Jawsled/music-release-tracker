@@ -16,6 +16,7 @@ A local-first desktop app that tracks new releases with webUI. Powered by [Music
 - **New release detection:** "Check All Artists" scans every tracked, non-archived artist (or just the one selected in the feed filter) and highlights new finds with an `UNSEEN` badge. A scan progress indicator stays visible in the header from any tab; the popup can be minimized. Scans can be paused/resumed, play a chime on completion, optionally show a desktop alert when the tab is hidden (enable *desktop alert* in the popup and allow browser notifications), and log everything to the Scan Logs panel. The dropdown beside the check button keeps the last completed scan's results available after the popup is closed, even across reloads.
 - **Sources:** Each data source can be toggled in Settings. Disabled sources are skipped when scanning and hidden across search, artist icons and link options. Bandcamp starts disabled (opt-in); MusicBrainz, iTunes and SoundCloud start enabled. Existing releases are never touched by toggling.
 - **Hide / unhide:** Hide individual releases from the feed (with undo), or review everything hidden via the Hidden only filter.
+- **Themes:** Pick a built-in color scheme in Settings (Warm, Nord, Dracula, Catppuccin Mocha/Latte, Tokyo Night, Gruvbox Dark, Rosé Pine, Solarized Light) or choose **Custom** to start from any preset and edit its colors. Changes apply instantly and are saved with your settings.
 - **Artist notes:** The 3-dot menu on each tracked artist lets you edit a free-text note, check a single artist, archive it, link or unlink sources, and untrack.
 - **Logs:** The Scan Logs panel streams scan activity with level filters, text search and pause.
 - **Startup options:** Optionally scan for new releases and/or run dedup automatically when the app starts. A one-time dedup repair also runs after a dedup-policy upgrade, regardless of this setting.
@@ -140,7 +141,7 @@ Telegram support was dropped during a significant rewrite. Feel free to build yo
 | Layer | Tech |
 | --- | --- |
 | Backend | Python, FastAPI, SQLite |
-| Frontend | Vanilla HTML/CSS/JS (dark theme) |
+| Frontend | Vanilla HTML/CSS/JS (built-in and custom themes) |
 | Data sources | [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API), [iTunes Search API](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI), [Bandcamp search/mobile API](https://bandcamp.com), [SoundCloud V2 API](https://soundcloud.com), no API keys required |
 
 ## Requirements

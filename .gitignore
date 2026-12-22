@@ -5,6 +5,7 @@ BACKUP/
 .cache/
 .env
 .tmp-verify/
+.tmp-verify2/
 .cpu-test/
 
 # dbs (personal data)

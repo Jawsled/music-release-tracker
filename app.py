@@ -1460,6 +1460,19 @@ async def set_artist_archived(artist_id: int, body: ArchiveUpdate):
     return {"status": "ok", "artist": artist}
 
 
+class FavoriteUpdate(BaseModel):
+    favorite: bool = True
+
+
+@app.post("/api/artists/{artist_id}/favorite")
+async def set_artist_favorite(artist_id: int, body: FavoriteUpdate):
+    """Star/unstar an artist (priority group checked first)."""
+    artist = db.set_artist_favorite(artist_id, body.favorite)
+    if artist is None:
+        return {"status": "error", "message": "Artist not found"}
+    return {"status": "ok", "artist": artist}
+
+
 class DisambiguationUpdate(BaseModel):
     disambiguation: str = ""
 
@@ -1516,6 +1529,7 @@ async def import_artists(request: Request):
         bandcamp_url = entry.get("bandcamp_url")
         bandcamp_band_id = entry.get("bandcamp_band_id")
         archived = bool(entry.get("archived", False))
+        favorite = bool(entry.get("favorite", False))
         if bandcamp_url:
             # Accept full URLs from hand-edited exports; store the bare host.
             bandcamp_url = (
@@ -1552,6 +1566,7 @@ async def import_artists(request: Request):
                 bandcamp_url=bandcamp_url,
                 bandcamp_band_id=bandcamp_band_id,
                 archived=archived,
+                favorite=favorite,
             )
             added += 1
         except Exception as e:
@@ -1566,6 +1581,55 @@ async def import_artists(request: Request):
 # X-Next-Cursor header, so the feed never ships the whole library at once.
 FEED_PAGE_SIZE = 60
 FEED_PAGE_MAX = 200
+HIDDEN_REASONS = ("manual", "dedup_title", "dedup_track", "unknown")
+UNSEEN_BUCKETS = ("recent", "catalogue")
+RELEASE_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud")
+
+
+def _normalize_source_filter(value: str) -> str:
+    """Lowercase a source filter and drop unknown values instead of matching nothing."""
+    src = (value or "").strip().lower()
+    return src if src in RELEASE_SOURCES else ""
+
+
+def _release_filter_args(
+    *,
+    artist_id: Optional[int],
+    type: Optional[str],
+    unseen_only: bool,
+    include_hidden: bool,
+    hidden_only: bool,
+    hidden_reason: str,
+    q: str,
+    when: str,
+    source: str,
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
+) -> dict:
+    """Normalize release query params into db.get_releases/count kwargs."""
+    type_list = [t.strip() for t in type.split(",") if t.strip()] if type else None
+    q = q.strip()[:120]
+    when = when if when in ("upcoming", "month") else ""
+    reason = hidden_reason if hidden_reason in HIDDEN_REASONS else ""
+    src = _normalize_source_filter(source)
+    bucket = unseen_bucket if unseen_bucket in UNSEEN_BUCKETS else ""
+    if reason:
+        hidden_only = True
+    if not unseen_only:
+        bucket = ""
+    return dict(
+        artist_id=artist_id,
+        release_type=type_list,
+        unseen_only=unseen_only,
+        include_hidden=include_hidden or hidden_only,
+        hidden_only=hidden_only,
+        hidden_reason=reason,
+        q=q,
+        when=when,
+        source=src,
+        unseen_bucket=bucket,
+        favorites_only=favorites_only,
+    )
 
 # Cursors are opaque to the client. URL-encoded parts keep artist names (or
 # anything else) from colliding with the separator; the first part tags the
@@ -1640,25 +1704,30 @@ async def list_releases(
     unseen_only: bool = Query(False),
     include_hidden: bool = Query(False),
     hidden_only: bool = Query(False),
+    hidden_reason: str = Query(""),
     q: str = Query(""),
     when: str = Query(""),
+    source: str = Query(""),
+    unseen_bucket: str = Query(""),
     sort: str = Query("date"),
     limit: int = Query(FEED_PAGE_SIZE, ge=1, le=FEED_PAGE_MAX),
     cursor: str = Query(""),
+    favorites: bool = Query(False),
 ):
-    # Parse comma-separated type filter; empty means "all"
-    type_list = [t.strip() for t in type.split(",")] if type else None
-    q = q.strip()[:120]
     when = when if when in ("upcoming", "month") else ""
     sort = sort if sort in ("date", "recent", "artist") else "date"
-    filters = dict(
+    filters = _release_filter_args(
         artist_id=artist_id,
-        release_type=type_list,
+        type=type,
         unseen_only=unseen_only,
-        include_hidden=include_hidden or hidden_only,
+        include_hidden=include_hidden,
         hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
         q=q,
         when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites,
     )
     releases = db.get_releases(
         **filters, sort=sort, limit=limit, cursor=_decode_cursor(cursor)
@@ -1675,14 +1744,159 @@ async def list_releases(
     return releases
 
 
+@app.get("/api/releases/unseen_counts")
+async def release_unseen_counts(
+    artist_id: Optional[int] = Query(None),
+    type: Optional[str] = Query(None),
+    hidden_only: bool = Query(False),
+    hidden_reason: str = Query(""),
+    q: str = Query(""),
+    when: str = Query(""),
+    source: str = Query(""),
+    favorites: bool = Query(False),
+):
+    """Unseen counts split into recent releases vs older catalogue."""
+    filters = _release_filter_args(
+        artist_id=artist_id,
+        type=type,
+        unseen_only=True,
+        include_hidden=hidden_only,
+        hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
+        q=q,
+        when=when,
+        source=source,
+        favorites_only=favorites,
+    )
+    return db.unseen_bucket_counts(
+        artist_id=filters["artist_id"],
+        release_type=filters["release_type"],
+        hidden_only=filters["hidden_only"],
+        hidden_reason=filters["hidden_reason"],
+        q=filters["q"],
+        when=filters["when"],
+        source=filters["source"],
+        favorites_only=filters["favorites_only"],
+    )
+
+
+@app.get("/api/releases/hidden_counts")
+async def release_hidden_counts(
+    artist_id: Optional[int] = Query(None),
+    type: Optional[str] = Query(None),
+    unseen_only: bool = Query(False),
+    q: str = Query(""),
+    when: str = Query(""),
+    source: str = Query(""),
+    unseen_bucket: str = Query(""),
+    favorites: bool = Query(False),
+):
+    """Hidden-release counts per reason, narrowed by the other active filters."""
+    filters = _release_filter_args(
+        artist_id=artist_id,
+        type=type,
+        unseen_only=unseen_only,
+        include_hidden=True,
+        hidden_only=True,
+        hidden_reason="",
+        q=q,
+        when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites,
+    )
+    return db.hidden_reason_counts(
+        artist_id=filters["artist_id"],
+        release_type=filters["release_type"],
+        unseen_only=filters["unseen_only"],
+        q=filters["q"],
+        when=filters["when"],
+        source=filters["source"],
+        unseen_bucket=filters["unseen_bucket"],
+        favorites_only=filters["favorites_only"],
+    )
+
+
+class BulkUnhideRequest(BaseModel):
+    ids: list[int] | None = None
+    all_matching: bool = False
+    artist_id: Optional[int] = None
+    type: Optional[str] = None
+    unseen_only: bool = False
+    hidden_reason: str = ""
+    q: str = ""
+    when: str = ""
+    source: str = ""
+    unseen_bucket: str = ""
+
+
+@app.post("/api/releases/bulk_unhide")
+async def bulk_unhide_releases(body: BulkUnhideRequest):
+    """Unhide selected releases or every hidden row matching active filters."""
+    if body.all_matching:
+        filters = _release_filter_args(
+            artist_id=body.artist_id,
+            type=body.type,
+            unseen_only=body.unseen_only,
+            include_hidden=True,
+            hidden_only=True,
+            hidden_reason=body.hidden_reason,
+            q=body.q,
+            when=body.when,
+            source=body.source,
+            unseen_bucket=body.unseen_bucket,
+        )
+        count = db.unhide_releases_matching(
+            artist_id=filters["artist_id"],
+            release_type=filters["release_type"],
+            unseen_only=filters["unseen_only"],
+            hidden_reason=filters["hidden_reason"],
+            q=filters["q"],
+            when=filters["when"],
+            source=filters["source"],
+            unseen_bucket=filters["unseen_bucket"],
+        )
+    else:
+        count = db.unhide_releases_by_ids(body.ids or [])
+    return {"status": "ok", "unhidden": count}
+
+
+CALENDAR_REMINDER_VALUES = ("none", "day_before", "release_day", "both")
+
+
+def _calendar_reminders() -> list[str]:
+    """Active VALARM reminder names from the saved calendar_reminder setting."""
+    setting = db.get_all_settings().get("calendar_reminder", "none")
+    return calendar_feed.reminders_for_setting(setting)
+
+
+def _calendar_upcoming_releases(
+    artist_id: Optional[int],
+    type: Optional[str],
+    q: str,
+    source: str,
+) -> list[dict]:
+    """Upcoming visible releases matching the feed's calendar filters."""
+    type_list = [t.strip() for t in type.split(",") if t.strip()] if type else None
+    return db.get_releases(
+        artist_id=artist_id,
+        release_type=type_list,
+        q=q.strip()[:120],
+        when="upcoming",
+        sort="date",
+        source=_normalize_source_filter(source),
+    )
+
+
 @app.get("/api/calendar.ics")
 async def calendar_ics(
     artist_id: Optional[int] = Query(None),
     type: Optional[str] = Query(None),
     q: str = Query(""),
+    source: str = Query(""),
     release_id: Optional[int] = Query(None),
 ):
-    """Download upcoming visible releases (or one release) as an .ics file."""
+    """Subscribe to / download upcoming visible releases (or one release) as .ics."""
     if release_id is not None:
         row = db.get_release_with_artist(release_id)
         if not row or row.get("is_visible") == 0:
@@ -1693,24 +1907,37 @@ async def calendar_ics(
         releases = [row]
         filename = "music-release-tracker-release.ics"
     else:
-        type_list = [t.strip() for t in type.split(",")] if type else None
-        releases = db.get_releases(
-            artist_id=artist_id,
-            release_type=type_list,
-            q=q.strip()[:120],
-            when="upcoming",
-            sort="date",
-        )
+        releases = _calendar_upcoming_releases(artist_id, type, q, source)
         filename = "music-release-tracker-upcoming.ics"
-    body = calendar_feed.build_ics(releases)
+    events, _skipped = calendar_feed.partition_releases(releases)
+    body = calendar_feed.build_ics(releases, reminders=_calendar_reminders())
     return Response(
         content=body,
         media_type="text/calendar; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "private, max-age=0, no-store",
+            "X-Calendar-Events": str(len(events)),
         },
     )
+
+
+@app.get("/api/calendar/info")
+async def calendar_info(
+    artist_id: Optional[int] = Query(None),
+    type: Optional[str] = Query(None),
+    q: str = Query(""),
+    source: str = Query(""),
+):
+    """Event count and skipped partial dates for the current calendar filters."""
+    releases = _calendar_upcoming_releases(artist_id, type, q, source)
+    events, skipped = calendar_feed.partition_releases(releases)
+    return {
+        "events": len(events),
+        "skipped_partial": len(skipped),
+        "reminders": _calendar_reminders(),
+        "refresh_minutes": calendar_feed.REFRESH_MINUTES,
+    }
 
 @app.get("/api/artwork/download")
 async def download_artwork(
@@ -2391,13 +2618,18 @@ def _error_message(e: Exception) -> str:
 
 
 @app.get("/api/check")
-async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(None)):
+async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(None), favorites: bool = Query(False)):
     async def event_stream():
         all_artists = db.get_all_artists()
 
         # A full scan skips archived artists; checking one artist explicitly is
         # a manual override, so it runs even when that artist is archived.
-        if artist_id is not None:
+        if favorites:
+            artists = [a for a in all_artists if a.get("favorite") and not a.get("archived")]
+            if not artists:
+                yield _sse({"type": "done", "message": "No favourite artists to check.", "summary": []})
+                return
+        elif artist_id is not None:
             artists = [a for a in all_artists if a["id"] == artist_id]
             if not artists:
                 yield _sse({"type": "done", "message": "Artist not found.", "summary": []})
@@ -2407,6 +2639,8 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
             skipped_archived = len(all_artists) - len(artists)
             if skipped_archived:
                 _add_log("INFO", f"Skipping {skipped_archived} archived artist(s) in full scan")
+        # Starred artists first (stable), so favourites are checked before the rest.
+        artists.sort(key=lambda a: 0 if a.get("favorite") else 1)
 
         total = len(artists)
 
@@ -2561,6 +2795,10 @@ async def get_settings():
     """Return all settings."""
     settings = db.get_all_settings()
     settings.setdefault("port", str(DEFAULT_PORT))
+    settings.setdefault("calendar_reminder", "none")
+    settings.setdefault("startup_artist_filter", "all")
+    settings.setdefault("theme", "warm")
+    settings.setdefault("custom_theme", "")
     return settings
 
 
@@ -2583,6 +2821,29 @@ async def save_settings(request: Request):
             if port is None:
                 continue
             value = str(port)
+        if key == "calendar_reminder":
+            if str(value) not in CALENDAR_REMINDER_VALUES:
+                continue
+            value = str(value)
+        if key == "startup_artist_filter":
+            if str(value) not in ("all", "favorites"):
+                continue
+            value = str(value)
+        if key == "theme":
+            if not isinstance(value, str) or len(value) > 40:
+                continue
+            value = value.strip()
+        if key == "custom_theme":
+            if not isinstance(value, str) or len(value) > 20000:
+                continue
+            if value != "":
+                try:
+                    parsed_theme = json.loads(value)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(parsed_theme, dict):
+                    continue
+            value = str(value)
         db.set_setting(key, str(value))
     return {"status": "ok"}
 

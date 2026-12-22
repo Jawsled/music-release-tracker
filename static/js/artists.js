@@ -499,7 +499,7 @@ async function loadArtists() {
   const artists = await api("/api/artists");
   await refreshEnabledSources();
   _trackedArtists = artists;
-  if (activeTrackedFilterId && !_trackedArtists.some(a => String(a.id) === String(activeTrackedFilterId))) {
+  if (activeTrackedFilterId && activeTrackedFilterId !== "favorites" && !_trackedArtists.some(a => String(a.id) === String(activeTrackedFilterId))) {
     activeTrackedFilterId = "";
   }
   _updateTrackedBtn();
@@ -508,6 +508,7 @@ async function loadArtists() {
 
 function renderTrackedArtistItem(a) {
       const archived = !!a.archived;
+      const favorite = !!a.favorite;
       const hasMb = !!a.mbid;
       const hasItunes = !!a.itunes_artist_id;
       const hasBc = !!a.bandcamp_url;
@@ -595,6 +596,7 @@ function renderTrackedArtistItem(a) {
       const archiveIcon = `<svg class="dropdown-icon dropdown-icon-mono" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg>`;
       dropdownItems = `<button class="dropdown-item"${dataAttrs({ action: "check-artist", id: a.id })}>↻ Check this artist</button>` + dropdownItems;
       dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "toggle-archive", id: a.id, archived: archived ? "1" : "0" })}>${archiveIcon} ${archived ? "Unarchive" : "Archive"}</button>`;
+      dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "toggle-favorite", id: a.id, favorite: favorite ? "1" : "0" })}>★ ${favorite ? "Remove from Favourites" : "Add to Favourites"}</button>`;
       dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "edit-disambiguation", id: a.id })}><img src="/static/assets/edit.svg" alt="" class="dropdown-icon dropdown-icon-mono"> Edit note…</button>`;
       dropdownItems += `<button class="dropdown-item danger"${dataAttrs({ action: "confirm-remove", id: a.id })}>Untrack</button>`;
       
@@ -603,6 +605,7 @@ function renderTrackedArtistItem(a) {
           <div class="artist-identity" title="${esc(a.name)}${a.disambiguation ? ` — ${esc(a.disambiguation)}` : ""}">
             <span class="artist-name">${esc(a.name)}</span>
             ${a.disambiguation ? `<span class="artist-disambig"> — ${esc(a.disambiguation)}</span>` : ""}
+            ${favorite ? `<span class="artist-favorite-badge" title="Favourite — checked first and pinned in the Favourites view.">★ Favourite</span>` : ""}
             ${archived ? `<span class="artist-archived-badge" title="Archived — skipped by full scans. Use “Check this artist” to scan it manually.">Archived</span>` : ""}
           </div>
           <div class="artist-actions">
@@ -714,6 +717,24 @@ function doArchiveArtist(id, archived) {
     _refreshArtistsCache();
   }).catch(() => {
     showToast("Could not update archive — check Logs");
+  });
+}
+
+function requestFavoriteArtist(id, currentlyFavorite, btn) {
+  _closeArtistMenus();
+  doFavoriteArtist(id, !currentlyFavorite);
+}
+
+function doFavoriteArtist(id, favorite) {
+  apiRaw(`/api/artists/${id}/favorite`, {
+    method: "POST",
+    json: { favorite },
+  }).then(() => {
+    showToast(favorite ? "Added to Favourites" : "Removed from Favourites");
+    loadArtists();
+    _refreshArtistsCache();
+  }).catch(() => {
+    showToast("Could not update favourite — check Logs");
   });
 }
 
