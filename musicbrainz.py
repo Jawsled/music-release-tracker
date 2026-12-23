@@ -821,20 +821,92 @@ async def get_artist_release_count(mbid: str) -> int:
         return 0
 
 
+def _is_excluded_release_format(release: dict) -> bool:
+    """True for vinyl/cassette-style editions whose dates often lag digital.
+
+    MusicBrainz media ``format`` values look like ``12" Vinyl``, ``Cassette``
+    or ``Digital Media``. These formats are ignored when choosing a release
+    group's date unless every official edition uses one (then they are the
+    only date available and still fall back to the earliest one).
+    """
+    media = release.get("media") or []
+    if not isinstance(media, list):
+        return False
+    hints = (
+        "vinyl", "cassette", "8-track", "flexi", "minidisc",
+        "reel-to-reel", "shellac", "acetate", "cylinder",
+    )
+    for medium in media:
+        fmt = str((medium or {}).get("format") or "").strip().lower()
+        if fmt and any(hint in fmt for hint in hints):
+            return True
+    return False
+
+
+def _earlier_release_date(current: str, candidate: str) -> str:
+    """Return the earlier MusicBrainz date, preferring precision on ties.
+
+    Partial dates are compared by their known components only: a year-only
+    date and a full date in that year are compatible, so the full date wins
+    rather than losing the exact release day.
+    """
+    current = (current or "").strip()
+    candidate = (candidate or "").strip()
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+
+    def _parts(value: str) -> tuple[list[int], list[bool]]:
+        nums: list[int] = []
+        known: list[bool] = []
+        for chunk in value.split("-")[:3]:
+            try:
+                nums.append(int(chunk))
+                known.append(True)
+            except ValueError:
+                nums.append(0)
+                known.append(False)
+        while len(nums) < 3:
+            nums.append(0)
+            known.append(False)
+        return nums, known
+
+    cur_nums, cur_known = _parts(current)
+    cand_nums, cand_known = _parts(candidate)
+    for i in range(3):
+        if not (cur_known[i] and cand_known[i]):
+            continue
+        if cand_nums[i] != cur_nums[i]:
+            return candidate if cand_nums[i] < cur_nums[i] else current
+    # Compatible dates (or identical): keep the more specific one.
+    return candidate if sum(cand_known) > sum(cur_known) else current
+
+
 async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
     """Fetch all official release groups for an artist, plus the hit count.
 
     Uses the /release endpoint with status=official and inc=release-groups,
-    then deduplicates by release group ID. This filters out bootlegs and
+    then collapses releases by release group ID. This filters out bootlegs and
     unofficial releases that the /release-group endpoint cannot distinguish.
     Also fetches the URL to the release-group page from MusicBrainz.
+
+    A release group can have several official releases with different dates
+    (e.g. an earlier digital release and a later physical edition). Keep the
+    earliest official date per group, while ignoring vinyl/cassette-style
+    editions whenever another official format exists; falling back to them if
+    they are the only formats. Taking whichever release the browse response
+    returns first could turn an already-released album into an "upcoming"
+    physical pre-order.
+
+    The request includes ``media`` only to read each release's format (no
+    extra API calls; browse payload grows by roughly 10%).
 
     Browsing /release-group instead would need fewer pages (one release group
     usually has several official releases), but that browse endpoint rejects
     inc=releases, so it only offers ``first-release-date`` and no status
-    filter. That would rewrite stored dates backwards (e.g. an album's official
-    date -> the first single's date) and let bootlegs back into the feed, so
-    the extra pages are the cheaper mistake.
+    filter. That would let bootlegs pollute the feed, so the extra pages are
+    the cheaper mistake.
 
     artist-credits is included on the same request (no extra API calls) so
     credited/featured artists on each release can be shown in the UI.
@@ -846,8 +918,7 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
     The returned count is MusicBrainz's ``release-count`` for the same
     filters, for later comparison against :func:`get_artist_release_count`.
     """
-    seen_rg_ids = set()
-    all_releases = []
+    groups: dict[str, dict] = {}
     offset = 0
     limit = 100
     total = 0
@@ -859,7 +930,7 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
                 "artist": mbid,
                 "type": "album|ep|single|broadcast|other",
                 "status": "official",
-                "inc": "release-groups+artist-credits",
+                "inc": "release-groups+artist-credits+media",
                 "fmt": "json",
                 "limit": limit,
                 "offset": offset,
@@ -870,9 +941,8 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
         for release in data.get("releases", []):
             rg = release.get("release-group", {})
             rg_id = rg.get("id", "")
-            if not rg_id or rg_id in seen_rg_ids:
+            if not rg_id:
                 continue
-            seen_rg_ids.add(rg_id)
 
             primary_type = rg.get("primary-type", "")
             if primary_type not in ("Album", "EP", "Single", "Broadcast", "Other"):
@@ -881,27 +951,48 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
             if primary_type not in ("Album", "EP", "Single"):
                 primary_type = "Other"
 
-            # Use the official release's date instead of release-group's first-release-date
-            # to avoid bootleg/unofficial dates polluting the data
+            # Use the earliest official release's date instead of the
+            # release-group first-release-date so bootleg/unofficial dates
+            # cannot pollute the data while multi-edition groups still get
+            # their true first release date.
             release_date = release.get("date", "")
             if not release_date:
                 release_date = rg.get("first-release-date", "")
 
-            all_releases.append({
-                "mbid": rg_id,
-                "title": rg.get("title", ""),
-                "type": primary_type,
-                "date": release_date,
-                "url": f"https://musicbrainz.org/release-group/{rg_id}",
-                "artist_mbid": mbid,  # Store artist MBID for linking
-                "credits": _extract_credits(release.get("artist-credit"), mbid),
-            })
+            excluded_format = _is_excluded_release_format(release)
+            existing = groups.get(rg_id)
+            if existing is None:
+                groups[rg_id] = {
+                    "mbid": rg_id,
+                    "title": rg.get("title", ""),
+                    "type": primary_type,
+                    "date": "",
+                    "all_date": "",
+                    "preferred_date": "",
+                    "url": f"https://musicbrainz.org/release-group/{rg_id}",
+                    "artist_mbid": mbid,  # Store artist MBID for linking
+                    "credits": _extract_credits(release.get("artist-credit"), mbid),
+                }
+                existing = groups[rg_id]
+            existing["all_date"] = _earlier_release_date(
+                existing["all_date"], release_date
+            )
+            if not excluded_format:
+                existing["preferred_date"] = _earlier_release_date(
+                    existing["preferred_date"], release_date
+                )
 
         offset += limit
         if offset >= total:
             break
 
-    return all_releases, total
+    releases_out: list[dict] = []
+    for entry in groups.values():
+        entry["date"] = entry["preferred_date"] or entry["all_date"]
+        entry.pop("all_date", None)
+        entry.pop("preferred_date", None)
+        releases_out.append(entry)
+    return releases_out, total
 
 
 async def get_artist_releases(mbid: str) -> list[dict]:

@@ -76,7 +76,7 @@
             </div>
             <div class="settings-section">
                 <h3>Sources</h3>
-                <p class="settings-hint">Enable or disable data sources for search and release checking. Changes save automatically.</p>
+                <p class="settings-hint">Enable or disable data sources for search and release checking.</p>
                 <div class="settings-toggles">
                     <label class="settings-toggle">
                         <input type="checkbox" id="source-musicbrainz" data-change-action="save-settings">
@@ -133,8 +133,7 @@
                     <div class="settings-number-row">
                         <input type="number" id="setting-port" class="settings-number" min="1024" max="65535" step="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-port-hint">
                     </div>
-                    <p class="settings-hint" id="setting-port-hint">Preferred port for the web UI. Restart the app to apply. If the port is in use (or reserved by Windows), the app uses a nearby port instead. The <code>--port</code> argument and <code>MUSIC_RELEASE_TRACKER_PORT</code> environment variable take precedence.</p>
-                    <p class="settings-hint">Current session: <span id="setting-port-current"></span></p>
+                    <p class="settings-hint" id="setting-port-hint">Restart the app to apply. If the port is in use, the app uses a nearby port instead. The <code>--port</code> argument and <code>MUSIC_RELEASE_TRACKER_PORT</code> environment variable take precedence.</p>
                 </div>
             </div>
             <div class="settings-section" id="settings-calendar-section">
@@ -164,7 +163,7 @@
                         <input type="number" id="setting-dedup-date-window" class="settings-number" min="0" max="30" step="1" value="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-dedup-date-window-hint">
                         <span class="settings-number-affix">day(s)</span>
                     </div>
-                    <p class="settings-hint" id="setting-dedup-date-window-hint">SoundCloud singles released within this many days of an album/EP count as album tracks. Default: ±1 day. Changes apply when Dedup runs (or on the next scan).</p>
+                    <p class="settings-hint" id="setting-dedup-date-window-hint">Date difference allowance for mostly SoundCloud releases that happens a few days ahead of official release date.</p>
                 </div>
                 <div class="settings-maintenance">
                     <button class="check-btn" data-action="run-dedup">Run Dedup Now</button>

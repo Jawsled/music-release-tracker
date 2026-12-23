@@ -2352,6 +2352,12 @@ SCAN_CONCURRENCY = 5
 # this window anyway.
 CATALOG_PROBE_REUSE = 300
 
+# Bump when the cached MusicBrainz catalogue shape/semantics change so stale
+# entries are refetched instead of surviving until their TTL expires. v2:
+# release groups now store the earliest official release date across all
+# editions instead of whichever release the browse response returned first.
+MB_CATALOG_CACHE_VERSION = 3
+
 
 async def _check_one_artist(artist: dict) -> tuple[list[tuple[int, str]], str]:
     """Check one artist. Returns (new_rows, "") or ([], error_message).
@@ -2405,7 +2411,7 @@ async def _get_artist_catalog(mbid: str) -> list[dict]:
     """
     if not mbid:
         return []
-    key = f"mb_catalog:{mbid}"
+    key = f"mb_catalog:v{MB_CATALOG_CACHE_VERSION}:{mbid}"
     entry = cache.read(key)
     if entry is not None:
         cached, age = entry
