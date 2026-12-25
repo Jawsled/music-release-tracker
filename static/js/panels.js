@@ -61,16 +61,26 @@ function updateSidePanels() {
   document.body.classList.toggle("panel-settings", expanded && open === "settings");
   document.body.classList.toggle("panel-assistant", expanded && open === "assistant");
   panelScrim.classList.toggle("hidden", open === "" || expanded);
+  if (open === "settings" && !expanded) settingsPanel.setAttribute("aria-modal", "true");
+  else settingsPanel.removeAttribute("aria-modal");
 }
 window.addEventListener("resize", updateSidePanels);
 
+function restoreSettingsFocus() {
+  const target = _lastFocusedEl;
+  if (target && target.isConnected && target.getClientRects().length > 0) target.focus();
+  else settingsBtn.focus();
+}
+
 function closeSidePanels() {
+  const settingsWasOpen = !settingsPanel.classList.contains("hidden");
   logsPanel.classList.add("hidden");
   settingsPanel.classList.add("hidden");
   assistantPanel.classList.add("hidden");
   stopLogsRefresh();
   updateSidePanels();
-  if (_lastFocusedEl) _lastFocusedEl.focus();
+  if (settingsWasOpen) restoreSettingsFocus();
+  else if (_lastFocusedEl) _lastFocusedEl.focus();
 }
 window.closeSidePanels = closeSidePanels;
 
@@ -85,6 +95,7 @@ function toggleLogsPanel() {
     logsPanel.classList.remove("hidden");
     updateSidePanels();
     startLogsRefresh();
+    loadAiDedupSuggestions();
     logsPanel.querySelector(".popup-close-btn").focus();
   } else {
     logsPanel.classList.add("hidden");
@@ -179,7 +190,8 @@ settingsBtn.addEventListener("click", toggleSettingsPanel);
 function toggleSettingsPanel() {
   const hidden = settingsPanel.classList.contains("hidden");
   if (hidden) {
-    _lastFocusedEl = document.activeElement;
+    const active = document.activeElement;
+    _lastFocusedEl = active && active.getClientRects().length > 0 ? active : settingsBtn;
     logsPanel.classList.add("hidden");
     assistantPanel.classList.add("hidden");
     stopLogsRefresh();
@@ -190,6 +202,7 @@ function toggleSettingsPanel() {
   } else {
     settingsPanel.classList.add("hidden");
     updateSidePanels();
+    restoreSettingsFocus();
   }
 }
 
@@ -204,7 +217,32 @@ document.addEventListener("click", e => {
     if (!settingsPanel.contains(e.target) && !settingsBtn.contains(e.target)) {
       settingsPanel.classList.add("hidden");
       updateSidePanels();
+      restoreSettingsFocus();
     }
+  }
+});
+
+// Narrow screens use Settings as a modal overlay. Keep Tab navigation inside it,
+// including wrapping at both ends; the wide side-panel layout remains nonmodal.
+document.addEventListener("keydown", e => {
+  if (e.key !== "Tab" || settingsPanel.classList.contains("hidden") || window.innerWidth > SIDE_PANEL_NARROW_MAX) return;
+  const focusable = Array.from(settingsPanel.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+  )).filter(el => el.tabIndex >= 0 && el.getClientRects().length > 0);
+  if (!focusable.length) {
+    e.preventDefault();
+    return;
+  }
+  const activeIndex = focusable.indexOf(document.activeElement);
+  if (activeIndex === -1) {
+    e.preventDefault();
+    (e.shiftKey ? focusable[focusable.length - 1] : focusable[0]).focus();
+  } else if (e.shiftKey && activeIndex === 0) {
+    e.preventDefault();
+    focusable[focusable.length - 1].focus();
+  } else if (!e.shiftKey && activeIndex === focusable.length - 1) {
+    e.preventDefault();
+    focusable[0].focus();
   }
 });
 
@@ -298,7 +336,6 @@ async function loadSettings() {
   await loadThemeSettings(loadedSettings || undefined);
   loadDedupRules();
   loadExplicitMap();
-  loadAiDedupSuggestions();
   if (typeof loadAssistantStatus === "function") loadAssistantStatus();
 }
 
@@ -626,15 +663,12 @@ function stopAiDedupPoll() {
 }
 
 async function loadAiDedupSuggestions() {
-  const list = document.getElementById("ai-dedup-list");
-  if (!list) return;
   let data;
   try {
     data = await api("/api/dedup-suggestions");
   } catch {
     return;
   }
-  renderAiDedupList(data);
   const btn = document.getElementById("ai-dedup-btn");
   if (btn) btn.disabled = !!data.running;
   if (data.running) {
@@ -647,10 +681,7 @@ async function loadAiDedupSuggestions() {
   if (summary && summary.error) {
     setAiDedupStatus(`Error: ${summary.error}`, "error");
   } else if (summary) {
-    setAiDedupStatus(
-      `Last run: ${summary.suggestions_created} new suggestion(s) from ${summary.candidates} candidate pair(s)`,
-      "success"
-    );
+    setAiDedupStatus("Last run finished.", "success");
   }
 }
 
@@ -669,57 +700,4 @@ async function runAiDedup() {
     setAiDedupStatus("Network error", "error");
     if (btn) btn.disabled = false;
   }
-}
-
-function renderAiDedupList(data) {
-  const list = document.getElementById("ai-dedup-list");
-  if (!list) return;
-  const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
-  if (!suggestions.length) {
-    list.innerHTML = '<p class="dedup-empty">No suggestions yet — run AI Dedup to compare likely duplicates.</p>';
-    return;
-  }
-  list.innerHTML = html`${suggestions.map(renderAiDedupCard)}`;
-}
-
-function renderAiDedupCard(s) {
-  const pct = Math.round((Number(s.confidence) || 0) * 100);
-  const labels = { pending: "Pending", confirmed: "Hidden", dismissed: "Dismissed", stale: "Stale" };
-  const statusClass = `suggestion-status suggestion-status-${s.status}`;
-  const statusLabel = labels[s.status] || s.status;
-  const actions = s.status === "pending"
-    ? html`<button class="check-btn suggestion-btn"${raw(dataAttrs({ action: "confirm-dedup-suggestion", id: s.id }))}>${uiIcon("human-approval", "ui-icon-gap")}Confirm hide</button><button class="link-btn suggestion-btn"${raw(dataAttrs({ action: "dismiss-dedup-suggestion", id: s.id }))}>${uiIcon("user-non-approval", "ui-icon-gap")}Dismiss</button>`
-    : raw("");
-  return html`
-    <div class="dedup-card suggestion-card">
-      <div class="suggestion-main">
-        <span class="suggestion-titles" title="${s.hide_title} → ${s.keeper_title}"><span class="suggestion-title suggestion-hide">${raw(sourceIcon(s.hide_source, 14))}<span class="dedup-quote">“</span>${s.hide_title}<span class="dedup-quote">”</span></span><span class="dedup-map-arrow">→</span><span class="suggestion-title suggestion-keeper">${raw(sourceIcon(s.keeper_source, 14))}<span class="dedup-quote">“</span>${s.keeper_title}<span class="dedup-quote">”</span></span></span>
-        <span class="suggestion-meta">${s.artist_name} · ${pct}% · ${s.reason}</span>
-      </div>
-      <span class="${statusClass}">${statusLabel}</span>
-      ${actions}
-    </div>`;
-}
-
-async function confirmDedupSuggestion(id) {
-  await decideDedupSuggestion(id, "confirm", "Duplicate hidden.");
-}
-
-async function dismissDedupSuggestion(id) {
-  await decideDedupSuggestion(id, "dismiss", "Suggestion dismissed.");
-}
-
-async function decideDedupSuggestion(id, action, doneText) {
-  try {
-    const data = await api(`/api/dedup-suggestions/${id}/${action}`, { method: "POST" });
-    if (data.status === "error") {
-      showToast(data.message || "Could not update suggestion.", null);
-    } else {
-      showToast(doneText, action === "confirm" ? "View feed" : null, action === "confirm" ? () => applyFeedFilterChange() : null);
-      loadReleases();
-    }
-  } catch {
-    showToast("Network error", null);
-  }
-  await loadAiDedupSuggestions();
 }

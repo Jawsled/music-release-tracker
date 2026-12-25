@@ -57,10 +57,21 @@ function _loadLastScan() {
     const saved = JSON.parse(localStorage.getItem(LAST_SCAN_KEY) || "null");
     if (!saved || saved.version !== LAST_SCAN_VERSION || !Array.isArray(saved.summary)) return null;
     saved.failed = Array.isArray(saved.failed) ? saved.failed : [];
+    saved.failedIds = _normalizeIds(saved.failedIds);
+    saved.selectedFailedIds = _normalizeIds(saved.selectedFailedIds);
+    const storedFailedCount = saved.failedCount;
+    saved.failedCount = Number.isInteger(storedFailedCount) && storedFailedCount >= 0
+      ? storedFailedCount
+      : saved.failed.length;
     return saved;
   } catch {
     return null;
   }
+}
+
+function _normalizeIds(value) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map(id => Number(id)).filter(id => Number.isInteger(id) && id > 0))];
 }
 
 function _saveLastScan(scan) {
@@ -121,13 +132,20 @@ function renderCheckHistory() {
 
   const total = _lastScanTotal();
   const failed = lastScan.failed || [];
+  const failedCount = Number.isInteger(lastScan.failedCount) && lastScan.failedCount >= 0
+    ? lastScan.failedCount
+    : failed.length;
   const scope = lastScan.artistName ? `Checked ${lastScan.artistName}` : "All artists";
   const meta = [scope, _formatScanTime(lastScan.finishedAt)].filter(Boolean).join(" · ");
   const results = total > 0
     ? `<div class="popup-results check-history-results">${renderSummary(lastScan.summary, "")}</div>`
     : `<p class="check-history-empty">No new releases found.</p>`;
-  const failedHtml = failed.length
-    ? `<div class="check-history-failed">Could not check: ${failed.map(n => esc(n)).join(", ")}</div>`
+  const failedText = failed.length
+    ? failed.map(n => esc(n)).join(", ")
+    : `${failedCount} artist(s)`;
+  const remaining = failedCount - failed.length;
+  const failedHtml = failedCount > 0
+    ? `<div class="check-history-failed">Could not check: ${failedText}${remaining > 0 ? ` (+${remaining} more)` : ""}</div>`
     : "";
   const viewAction = total > 0
     ? `<button type="button" class="check-btn" data-action="view-new-results">View new in feed</button>`
@@ -141,7 +159,7 @@ function renderCheckHistory() {
       </div>
       <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
     </div>
-    <div class="check-history-status">${esc(total)} new release(s)${failed.length ? ` · ${failed.length} failed` : ""}</div>
+    <div class="check-history-status">${esc(total)} new release(s)${failedCount > 0 ? ` · ${failedCount} failed` : ""}</div>
     ${results}
     ${failedHtml}
     <div class="check-history-actions">${viewAction}</div>
@@ -188,6 +206,8 @@ let scanStartTime = 0;
 let scanArtistFilter = "";
 let scanArtistName = "";
 let lastFailed = [];
+let lastFailedIds = [];
+let scanFailedIds = []; // Exact failed-only target set for pause/resume
 // A release check started from the assistant chat runs server-side without an
 // SSE stream on this page; the background watch mirrors its progress into the
 // same UI (header indicator, popup, button) a Check Now scan gets.
@@ -196,9 +216,8 @@ let backgroundScanStatus = null;
 let backgroundCheckAnnounced = false;
 
 function retryFailed() {
-  if (!lastFailed.length || scanRunning) return;
-  // Re-run full check; server will quickly pass clean artists, failed ones retried
-  runCheck(0);
+  if (!lastFailedIds.length || scanRunning || scanPaused) return;
+  runCheck(0, [...lastFailedIds]);
 }
 
 document.getElementById("markallasseen").addEventListener("click", markAllReleasesSeen);
@@ -275,11 +294,15 @@ window.togglePauseCheck = function () {
 
     pauseBtn.textContent = "Pause";
     pauseBtn.classList.remove("resuming");
-    runCheck(currentSkip);
+    runCheck(
+      currentSkip,
+      scanFailedIds.length ? [...scanFailedIds] : null,
+      scanArtistFilter
+    );
   }
 };
 
-function runCheck(skip = 0) {
+function runCheck(skip = 0, failedIds = null, artistFilter = null) {
   if (activeSource) activeSource.close(); // Close any lingering connection
 
   scanRunning = true;
@@ -287,13 +310,23 @@ function runCheck(skip = 0) {
   scanStartTime = Date.now();
   _updateGlobalScanIndicator("Checking…");
   // Snapshot filter at scan start so mid-scan filter changes don't corrupt resume
-  scanArtistFilter = activeArtistFilterId || "";
-  scanArtistName = scanArtistFilter ? (_getArtistName(scanArtistFilter) || "") : "";
+  const retryIds = _normalizeIds(failedIds);
+  scanFailedIds = retryIds;
+  scanArtistFilter = retryIds.length
+    ? ""
+    : (artistFilter !== null ? artistFilter : (activeArtistFilterId || ""));
+  scanArtistName = retryIds.length
+    ? retryIds.map(id => _getArtistName(String(id)) || String(id)).join(", ")
+    : (scanArtistFilter ? (_getArtistName(scanArtistFilter) || "") : "");
   lastFailed = [];
+  lastFailedIds = [];
 
   // Build URL with artist_id if a specific artist is selected
   let url = `/api/check?skip=${skip}`;
-  if (scanArtistFilter === "favorites") {
+  if (retryIds.length) {
+    for (const id of retryIds) url += `&failed_ids=${encodeURIComponent(id)}`;
+    checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking failed artists…`;
+  } else if (scanArtistFilter === "favorites") {
     url += `&favorites=1`;
     checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking Favourites…`;
   } else if (scanArtistFilter) {
@@ -310,6 +343,8 @@ function runCheck(skip = 0) {
   summaryBody.classList.add("hidden");
   const failedBody = document.getElementById("failed-body");
   if (failedBody) { failedBody.innerHTML = ""; failedBody.classList.add("hidden"); }
+  const retryBtn = document.getElementById("retry-failed-btn");
+  if (retryBtn) retryBtn.style.display = "none";
   if (summaryActions) summaryActions.classList.add("hidden");
   if (checkProgressDetail) checkProgressDetail.textContent = "";
   checkProgressBar.style.width = "0%";
@@ -366,6 +401,7 @@ function runCheck(skip = 0) {
       pauseBtn.classList.add("hidden");
       _updateCheckBtn();
       _updateGlobalScanIndicator();
+      popupTitle.textContent = "Error";
       checkProgressText.textContent = data.message;
       checkProgressText.className = "check-progress-text error";
     } else if (data.type === "done") {
@@ -397,12 +433,16 @@ function runCheck(skip = 0) {
       const totalNew = mergedSummary.reduce((sum, s) => sum + s.new_releases.length, 0);
       const failedNames = Array.isArray(data.failed) ? data.failed : [];
       lastFailed = failedNames;
-      const failedCount = failedNames.length;
+      lastFailedIds = _normalizeIds(data.failed_ids);
+      const failedCount = Math.max(failedNames.length, lastFailedIds.length);
+      const serverMessage = typeof data.message === "string" ? data.message : "";
+      const noResultMessage = mergedSummary.length === 0 && failedCount === 0 && serverMessage;
       _notifyScanDone(totalNew, failedCount);
       const elapsed = Math.round((Date.now() - scanStartTime) / 1000);
-      checkProgressText.textContent =
-        `Done in ${elapsed}s — ${totalNew} new release(s).` +
-        (failedCount > 0 ? ` ${failedCount} failed.` : "");
+      checkProgressText.textContent = noResultMessage
+        ? serverMessage
+        : `Done in ${elapsed}s — ${totalNew} new release(s).` +
+          (failedCount > 0 ? ` ${failedCount} failed.` : "");
       checkProgressText.className = "check-progress-text" + (failedCount > 0 ? " error" : " done");
       const failedBody = document.getElementById("failed-body");
       if (failedBody) {
@@ -415,7 +455,9 @@ function runCheck(skip = 0) {
         }
       }
       const retryBtn = document.getElementById("retry-failed-btn");
-      if (retryBtn) retryBtn.style.display = failedCount > 0 ? "" : "none";
+      if (retryBtn) {
+        retryBtn.style.display = failedCount > 0 && lastFailedIds.length > 0 ? "" : "none";
+      }
 
       if (mergedSummary.length > 0) {
         lastSummary = mergedSummary;
@@ -434,6 +476,9 @@ function runCheck(skip = 0) {
         artistName: scanArtistName,
         summary: mergedSummary,
         failed: failedNames,
+        failedIds: lastFailedIds,
+        selectedFailedIds: _normalizeIds(data.selected_failed_ids),
+        failedCount,
       });
 
       // Reset state for next scan
@@ -591,13 +636,21 @@ function viewNewResults() {
 // Used by the Check Now SSE flow and by the background-check adoption below,
 // so a finished scan always lands in the last-scan dropdown, badge and feed.
 function recordCompletedScan(scan, { notify = false } = {}) {
+  const failed = Array.isArray(scan.failed) ? scan.failed : [];
+  const storedFailedCount = scan.failedCount;
+  const failedCount = Number.isInteger(storedFailedCount) && storedFailedCount >= 0
+    ? storedFailedCount
+    : failed.length;
   lastScan = {
     version: LAST_SCAN_VERSION,
     finishedAt: scan.finishedAt || new Date().toISOString(),
     durationSeconds: Number(scan.durationSeconds) || 0,
     artistName: scan.artistName || "",
     summary: Array.isArray(scan.summary) ? scan.summary : [],
-    failed: Array.isArray(scan.failed) ? scan.failed : [],
+    failed: failed,
+    failedCount: failedCount,
+    failedIds: _normalizeIds(scan.failedIds),
+    selectedFailedIds: _normalizeIds(scan.selectedFailedIds),
   };
   _saveLastScan(lastScan);
   _updateCheckHistoryBadge();
@@ -608,7 +661,7 @@ function recordCompletedScan(scan, { notify = false } = {}) {
   loadReleases();
   if (notify) {
     playChime();
-    _notifyScanDone(_lastScanTotal(), lastScan.failed.length);
+    _notifyScanDone(_lastScanTotal(), failedCount);
   }
 }
 
@@ -663,10 +716,16 @@ function _endBackgroundScanUi(status) {
   backgroundScanStatus = null;
   _updateGlobalScanIndicator();
   _updateCheckBtn();
-  if (checkPopup.classList.contains("hidden")) return;
-  pauseBtn.classList.add("hidden");
   const summary = Array.isArray(status && status.summary) ? status.summary : [];
   const failed = Array.isArray(status && status.failed) ? status.failed : [];
+  const storedFailedCount = status && status.failed_count;
+  const failedCount = Number.isInteger(storedFailedCount) && storedFailedCount >= 0
+    ? storedFailedCount
+    : failed.length;
+  lastFailedIds = _normalizeIds(status && status.failed_ids);
+  lastFailed = failed;
+  if (checkPopup.classList.contains("hidden")) return;
+  pauseBtn.classList.add("hidden");
   const totalNew = summary.reduce(
     (sum, s) => sum + (Array.isArray(s.new_releases) ? s.new_releases.length : 0),
     0
@@ -675,17 +734,22 @@ function _endBackgroundScanUi(status) {
   checkProgressBar.classList.add("done");
   const failedBody = document.getElementById("failed-body");
   const retryBtn = document.getElementById("retry-failed-btn");
-  lastFailed = failed;
   if (failedBody) {
-    if (failed.length > 0) {
-      failedBody.innerHTML = `Could not check: ${failed.map(n => esc(n)).join(", ")}`;
+    if (failedCount > 0) {
+      const failedText = failed.length
+        ? failed.map(n => esc(n)).join(", ")
+        : `${failedCount} artist(s)`;
+      const remaining = failedCount - failed.length;
+      failedBody.innerHTML = `Could not check: ${failedText}${remaining > 0 ? ` (+${remaining} more)` : ""}`;
       failedBody.classList.remove("hidden");
     } else {
       failedBody.innerHTML = "";
       failedBody.classList.add("hidden");
     }
   }
-  if (retryBtn) retryBtn.style.display = failed.length > 0 ? "" : "none";
+  if (retryBtn) {
+    retryBtn.style.display = failedCount > 0 && lastFailedIds.length > 0 ? "" : "none";
+  }
   if (status && status.error) {
     popupTitle.textContent = "Check failed";
     checkProgressText.textContent = status.error;
@@ -693,9 +757,13 @@ function _endBackgroundScanUi(status) {
     return;
   }
   popupTitle.textContent = "Done!";
+  const doneText = `Done — ${totalNew} new release(s).` +
+    (failedCount > 0 ? ` ${failedCount} failed.` : "");
   checkProgressText.textContent =
-    `Done — ${totalNew} new release(s).` + (failed.length ? ` ${failed.length} failed.` : "");
-  checkProgressText.className = "check-progress-text" + (failed.length ? " error" : " done");
+    totalNew === 0 && failedCount === 0 && status && status.message
+      ? String(status.message)
+      : doneText;
+  checkProgressText.className = "check-progress-text" + (failedCount > 0 ? " error" : " done");
   if (totalNew > 0) {
     lastSummary = summary;
     summaryBody.innerHTML = renderSummary(summary);
@@ -731,9 +799,12 @@ async function _adoptCompletedBackgroundScan(status) {
   recordCompletedScan({
     finishedAt,
     durationSeconds,
-    artistName: status.scope === "artist" ? (status.artist_name || "") : "",
+    artistName: status.scope === "artist" || status.scope === "failed" ? (status.artist_name || "") : "",
     summary: status.summary,
     failed: status.failed,
+    failedIds: _normalizeIds(status.failed_ids),
+    selectedFailedIds: _normalizeIds(status.selected_failed_ids),
+    failedCount: status.failed_count,
   }, { notify: true });
   if (!backgroundCheckToasted) {
     backgroundCheckToasted = true;
@@ -789,4 +860,3 @@ _updateCheckHistoryBadge();
 // Adopt a background check started from the assistant chat, including one
 // that was already running when this page (re)loaded.
 scheduleBackgroundCheckWatch();
-

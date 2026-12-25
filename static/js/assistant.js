@@ -237,7 +237,7 @@ function _assistantWelcomeHtml() {
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Summarize releases from the last 90 days.">${uiIcon("document", "ui-icon-gap")}Summarize releases from the last 90 days</button>
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Find visible releases that might be duplicates and propose any plausible ones so I can confirm.">${uiIcon("memory-search", "ui-icon-gap")}Find possible duplicates</button>
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Run a note backfill and tell me which artists are still missing a note.">${uiIcon("edit", "ui-icon-gap")}Fill missing notes and report who is left</button>
-        <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Check all artists for new releases and report what you find.">${uiIcon("tool-calling", "ui-icon-gap")}Check for new releases</button>
+        <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Check all artists for new releases and report what you find.">${uiIcon("tool-call-star", "ui-icon-gap")}Check for new releases</button>
       </div>
     </div>
   `;
@@ -482,7 +482,7 @@ function _assistantTracePreview(entry) {
 }
 
 function _assistantToolIconName(entry) {
-  if (entry.name === "thinking") return "brain";
+  if (entry.name === "thinking") return "thinking-atom";
   if (entry.ok === false) return "close";
   switch (entry.name) {
     case "web_search": return "globe";
@@ -503,8 +503,8 @@ function _assistantToolIconName(entry) {
     case "run_ai_dedup":
     case "get_ai_dedup_status":
     case "run_release_check":
-    case "get_release_check_status": return "tool-calling";
-    default: return "tool-calling";
+    case "get_release_check_status": return "tool-call-star";
+    default: return "tool-call-star";
   }
 }
 
@@ -938,6 +938,7 @@ function openAssistantSettings() {
   }
   if (settingsPanel.classList.contains("hidden")) toggleSettingsPanel();
   const section = document.getElementById("settings-assistant-section");
+  if (section) section.open = true;
   if (section && typeof section.scrollIntoView === "function") {
     section.scrollIntoView({ block: "start" });
   }

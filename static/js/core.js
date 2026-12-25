@@ -132,11 +132,11 @@ function sourceIcon(source, size = 16) {
 // Icons are rendered as CSS masks so currentColor adapts to every theme and
 // button state. Pass "ui-icon-gap" via extraClass for icon+label buttons.
 const _UI_ICON_NAMES = new Set([
-  "add-link-horizontal", "brain", "close", "document", "edit", "export",
+  "add-link-horizontal", "brain", "thinking-atom", "close", "document", "edit", "export",
   "feed", "follow-add", "globe", "hidden", "human-approval",
   "import-download", "keyword-search",
   "link-off-horizontal", "log", "memory-search", "open", "plus", "remove",
-  "search", "settings-cog", "tool-calling", "toolbox", "undo",
+  "search", "settings-cog", "tool-calling", "tool-call-star", "toolbox", "undo",
   "user-non-approval", "user-person", "users-people", "visible",
   "webhook-in", "webhook-out",
 ]);
@@ -146,4 +146,3 @@ function uiIcon(name, extraClass = "") {
   const cls = `ui-icon ui-icon-${key}${extraClass ? ` ${extraClass}` : ""}`;
   return raw(`<span class="${cls}" aria-hidden="true"></span>`);
 }
-

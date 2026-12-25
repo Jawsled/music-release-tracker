@@ -36,6 +36,39 @@
                 <button class="popup-close-btn" data-action="toggle-logs-panel" aria-label="Close logs"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
         </div>
+        <details class="logs-maintenance">
+            <summary class="logs-maintenance-summary"><span class="ui-icon ui-icon-toolbox" aria-hidden="true"></span><span>Maintenance</span></summary>
+            <div class="logs-maintenance-body">
+                <div class="logs-maintenance-row">
+                    <span class="logs-maintenance-label">Dedup</span>
+                    <div class="logs-maintenance-actions">
+                        <button type="button" class="link-btn" data-action="run-dedup">Run Dedup</button>
+                        <span id="dedup-status" class="settings-status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div class="logs-maintenance-row">
+                    <span class="logs-maintenance-label">AI dedup</span>
+                    <div class="logs-maintenance-actions">
+                        <button type="button" class="link-btn" id="ai-dedup-btn" data-action="run-ai-dedup">Run AI Dedup</button>
+                        <span id="ai-dedup-status" class="settings-status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div class="logs-maintenance-row">
+                    <span class="logs-maintenance-label">Assistant connection</span>
+                    <div class="logs-maintenance-actions">
+                        <button type="button" class="link-btn" data-action="test-assistant-connection">Test connection</button>
+                        <span id="assistant-test-status" class="settings-status" aria-live="polite"></span>
+                    </div>
+                </div>
+                <div class="logs-maintenance-row">
+                    <span class="logs-maintenance-label">Webhook</span>
+                    <div class="logs-maintenance-actions">
+                        <button type="button" class="link-btn" data-action="test-webhook">Test webhook</button>
+                        <span id="webhook-test-status" class="settings-status" aria-live="polite"></span>
+                    </div>
+                </div>
+            </div>
+        </details>
         <div class="logs-toolbar">
             <div class="log-filters" role="group" aria-label="Filter logs by level">
                 <button type="button" class="chip active" data-log-level="ALL" data-action="set-log-level">All</button>
@@ -58,230 +91,233 @@
             <button class="popup-close-btn" data-action="toggle-settings-panel" aria-label="Close settings"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
         </div>
         <div class="settings-container">
-            <div class="settings-section" id="settings-theme-section">
-                <h3>Theme</h3>
-                <p class="settings-hint">Pick a color scheme or build your own. Changes apply instantly and save automatically.</p>
-                <div id="theme-preset-grid" class="theme-preset-grid" role="group" aria-label="Theme presets"></div>
-                <span id="theme-status" class="settings-status theme-status" aria-live="polite"></span>
-                <div id="theme-custom-editor" class="theme-custom-editor hidden">
-                    <div class="theme-custom-row">
-                        <label for="theme-custom-base">Start from</label>
-                        <select id="theme-custom-base" class="theme-custom-select"></select>
+            <details class="settings-section settings-details" open>
+                <summary class="settings-summary"><span class="settings-summary-title">General</span></summary>
+                <div class="settings-section-body">
+                    <section class="settings-subsection" id="settings-theme-section" aria-label="Theme">
+                        <h4>Theme</h4>
+                        <p class="settings-hint">Choose a preset or customize colors. Changes save automatically.</p>
+                        <div id="theme-preset-grid" class="theme-preset-grid" role="group" aria-label="Theme presets"></div>
+                        <span id="theme-status" class="settings-status theme-status" aria-live="polite"></span>
+                        <div id="theme-custom-editor" class="theme-custom-editor hidden">
+                            <div class="theme-custom-row">
+                                <label for="theme-custom-base">Start from</label>
+                                <select id="theme-custom-base" class="theme-custom-select"></select>
+                            </div>
+                            <p class="settings-hint theme-custom-hint">Related shades and contrast colors are derived automatically.</p>
+                            <div id="theme-custom-fields" class="theme-custom-fields"></div>
+                            <div class="theme-custom-actions">
+                                <button type="button" class="link-btn" id="theme-custom-reset">Reset to <span id="theme-custom-reset-label">Warm</span></button>
+                            </div>
+                        </div>
+                    </section>
+                    <section class="settings-subsection" aria-label="Sources">
+                        <h4>Sources</h4>
+                        <p class="settings-hint">Sources used for search and release checking.</p>
+                        <div class="settings-toggles">
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="source-musicbrainz" data-change-action="save-settings">
+                                <span class="settings-toggle-label">MusicBrainz</span>
+                                <span class="settings-toggle-desc">Album, EP, Single metadata</span>
+                            </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="source-itunes" data-change-action="save-settings">
+                                <span class="settings-toggle-label">iTunes / Apple Music</span>
+                                <span class="settings-toggle-desc">Album, EP, Single metadata</span>
+                            </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="source-bandcamp" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Bandcamp</span>
+                                <span class="settings-toggle-desc">Opt-in: exclusive/non-streaming releases</span>
+                            </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="source-soundcloud" data-change-action="save-settings">
+                                <span class="settings-toggle-label">SoundCloud</span>
+                                <span class="settings-toggle-desc">Individual track releases</span>
+                            </label>
+                        </div>
+                    </section>
+                    <section class="settings-subsection" aria-label="Startup">
+                        <h4>Startup</h4>
+                        <div class="settings-toggles">
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="setting-startup-refresh" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Check for new releases on startup</span>
+                            </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="setting-startup-dedup" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Check for duplicates on startup</span>
+                            </label>
+                        </div>
+                        <div class="settings-field">
+                            <span class="settings-field-label">Start feed showing</span>
+                            <div class="settings-radio-group">
+                                <label class="settings-radio">
+                                    <input type="radio" name="setting-startup-artist" id="setting-startup-artist-all" value="all" data-change-action="save-settings">
+                                    <span>All artists</span>
+                                </label>
+                                <label class="settings-radio">
+                                    <input type="radio" name="setting-startup-artist" id="setting-startup-artist-favorites" value="favorites" data-change-action="save-settings">
+                                    <span>★ Favourites only</span>
+                                </label>
+                            </div>
+                        </div>
+                    </section>
+                    <details class="settings-advanced">
+                        <summary class="settings-advanced-summary"><span>Advanced server settings</span></summary>
+                        <div class="settings-advanced-body">
+                            <div class="settings-field">
+                                <label class="settings-field-label" for="setting-port">Port</label>
+                                <div class="settings-number-row">
+                                    <input type="number" id="setting-port" class="settings-number" min="1024" max="65535" step="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-port-hint">
+                                </div>
+                                <p class="settings-hint" id="setting-port-hint">Restart to apply. A nearby port is used if needed; <code>--port</code> and <code>MUSIC_RELEASE_TRACKER_PORT</code> take precedence.</p>
+                            </div>
+                        </div>
+                    </details>
+                </div>
+            </details>
+            <details class="settings-section settings-details" id="settings-assistant-section" aria-label="AI Assistant">
+                <summary class="settings-summary"><span class="ui-icon ui-icon-thinking-atom" aria-hidden="true"></span><span class="settings-summary-title">AI Assistant</span></summary>
+                <div class="settings-section-body">
+                    <p class="settings-hint">Connect an OpenAI-compatible server such as Ollama, LM Studio, llama.cpp, or OpenRouter. The assistant can read your library and run note backfill and release checks; it cannot edit notes or delete data.</p>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-base-url">Base URL</label>
+                        <input type="text" id="setting-llm-base-url" class="settings-text" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                        <p class="settings-hint"><code>/v1/chat/completions</code> is appended when missing.</p>
                     </div>
-                    <p class="settings-hint theme-custom-hint">Edit any color below; related shades and contrast colors are derived automatically.</p>
-                    <div id="theme-custom-fields" class="theme-custom-fields"></div>
-                    <div class="theme-custom-actions">
-                        <button type="button" class="link-btn" id="theme-custom-reset">Reset to <span id="theme-custom-reset-label">Warm</span></button>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-model">Model</label>
+                        <input type="text" id="setting-llm-model" class="settings-text" placeholder="e.g. llama3.1:8b" spellcheck="false" autocomplete="off" data-change-action="save-settings">
                     </div>
-                </div>
-            </div>
-            <div class="settings-section">
-                <h3>Sources</h3>
-                <p class="settings-hint">Enable or disable data sources for search and release checking.</p>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="source-musicbrainz" data-change-action="save-settings">
-                        <span class="settings-toggle-label">MusicBrainz</span>
-                        <span class="settings-toggle-desc">Album, EP, Single metadata</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="source-itunes" data-change-action="save-settings">
-                        <span class="settings-toggle-label">iTunes / Apple Music</span>
-                        <span class="settings-toggle-desc">Album, EP, Single metadata</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="source-bandcamp" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Bandcamp</span>
-                        <span class="settings-toggle-desc">Opt-in: exclusive/non-streaming releases</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="source-soundcloud" data-change-action="save-settings">
-                        <span class="settings-toggle-label">SoundCloud</span>
-                        <span class="settings-toggle-desc">Individual track releases</span>
-                    </label>
-                </div>
-            </div>
-            <div class="settings-section">
-                <h3>Startup</h3>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-startup-refresh" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Check for new releases on startup</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-startup-dedup" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Check for duplicates on startup</span>
-                    </label>
-                </div>
-                <div class="settings-field">
-                    <span class="settings-field-label">Start feed showing</span>
-                    <div class="settings-radio-group">
-                        <label class="settings-radio">
-                            <input type="radio" name="setting-startup-artist" id="setting-startup-artist-all" value="all" data-change-action="save-settings">
-                            <span>All artists</span>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-api-key">API key <span class="settings-field-optional">(optional)</span></label>
+                        <input type="password" id="setting-llm-api-key" class="settings-text" placeholder="Not needed for local servers" autocomplete="new-password" data-change-action="save-settings">
+                    </div>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-timeout">Timeout (seconds)</label>
+                        <div class="settings-number-row">
+                            <input type="number" id="setting-llm-timeout" class="settings-number" min="10" max="600" step="5" inputmode="numeric" data-change-action="save-settings">
+                        </div>
+                    </div>
+                    <div class="settings-toggles">
+                        <label class="settings-toggle">
+                            <input type="checkbox" id="setting-llm-note-backfill" data-change-action="save-settings">
+                            <span class="settings-toggle-label">AI artist-note backfill</span>
+                            <span class="settings-toggle-desc">Last resort</span>
                         </label>
-                        <label class="settings-radio">
-                            <input type="radio" name="setting-startup-artist" id="setting-startup-artist-favorites" value="favorites" data-change-action="save-settings">
-                            <span>★ Favourites only</span>
+                    </div>
+                    <p class="settings-hint">Used only when other sources yield no note. The model receives structured facts, cleaned profile text, and optional public search snippets.</p>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-web-search-backend">Web search</label>
+                        <span class="select-wrap"><select id="setting-web-search-backend" class="sort-select" data-change-action="save-settings">
+                            <option value="ddg">DuckDuckGo (no setup)</option>
+                            <option value="searxng">SearXNG</option>
+                            <option value="off">Off</option>
+                        </select></span>
+                        <p class="settings-hint">Optional external lookup for artist facts; results are treated as untrusted text.</p>
+                    </div>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-searxng-url">SearXNG URL</label>
+                        <input type="text" id="setting-searxng-url" class="settings-text" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                        <p class="settings-hint">Required for SearXNG; JSON output must be enabled.</p>
+                    </div>
+                </div>
+            </details>
+            <details class="settings-section settings-details" id="settings-dedup-section" aria-label="Dedup and Maintenance">
+                <summary class="settings-summary"><span class="ui-icon ui-icon-tool-call-star" aria-hidden="true"></span><span class="settings-summary-title">Dedup / Maintenance</span></summary>
+                <div class="settings-section-body">
+                    <p class="settings-hint">Duplicate passes hide matching titles/types (including SoundCloud tracks already on an album); MusicBrainz takes priority. Hidden duplicates remain under Hidden.</p>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-dedup-date-window">Release date window</label>
+                        <div class="settings-number-row">
+                            <span class="settings-number-affix">±</span>
+                            <input type="number" id="setting-dedup-date-window" class="settings-number" min="0" max="30" step="1" value="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-dedup-date-window-hint">
+                            <span class="settings-number-affix">day(s)</span>
+                        </div>
+                        <p class="settings-hint" id="setting-dedup-date-window-hint">Date tolerance for SoundCloud releases that appear before the official date.</p>
+                    </div>
+                    <div class="settings-toggles">
+                        <label class="settings-toggle">
+                            <input type="checkbox" id="setting-llm-dedup-suggestions" data-change-action="save-settings">
+                            <span class="settings-toggle-label">AI duplicate suggestions</span>
                         </label>
                     </div>
-                </div>
-            </div>
-            <div class="settings-section">
-                <h3>Server</h3>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-port">Port</label>
-                    <div class="settings-number-row">
-                        <input type="number" id="setting-port" class="settings-number" min="1024" max="65535" step="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-port-hint">
-                    </div>
-                    <p class="settings-hint" id="setting-port-hint">Restart the app to apply. If the port is in use, the app uses a nearby port instead. The <code>--port</code> argument and <code>MUSIC_RELEASE_TRACKER_PORT</code> environment variable take precedence.</p>
-                </div>
-            </div>
-            <div class="settings-section" id="settings-calendar-section">
-                <h3>Calendar</h3>
-                <p class="settings-hint">Reminders added to subscribed calendars and downloaded .ics files for upcoming releases with a full date. Month/year-only releases are skipped.</p>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-cal-reminder-day-before" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Remind me the day before</span>
-                        <span class="settings-toggle-desc">09:00 the day before</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-cal-reminder-release-day" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Remind me on release day</span>
-                        <span class="settings-toggle-desc">09:00 on release day</span>
-                    </label>
-                </div>
-                <p class="settings-hint">Subscribed calendars poll the feed about every 30 minutes. New reminder choices apply on the next refresh.</p>
-            </div>
-            <div class="settings-section" id="settings-assistant-section">
-                <h3><span class="ui-icon ui-icon-brain" aria-hidden="true"></span>AI assistant</h3>
-                <p class="settings-hint">Connect an OpenAI-compatible chat-completions server (Ollama, LM Studio, llama.cpp, OpenRouter, etc.). The assistant can read your library, summarize releases, run note backfill and start release checks. It cannot edit notes or delete data.</p>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-llm-base-url">Base URL</label>
-                    <input type="text" id="setting-llm-base-url" class="settings-text" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" data-change-action="save-settings">
-                    <p class="settings-hint"><code>/v1/chat/completions</code> is appended when missing.</p>
-                </div>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-llm-model">Model</label>
-                    <input type="text" id="setting-llm-model" class="settings-text" placeholder="e.g. llama3.1:8b" spellcheck="false" autocomplete="off" data-change-action="save-settings">
-                </div>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-llm-api-key">API key <span class="settings-field-optional">(optional)</span></label>
-                    <input type="password" id="setting-llm-api-key" class="settings-text" placeholder="Not needed for local servers" autocomplete="new-password" data-change-action="save-settings">
-                </div>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-llm-timeout">Timeout (seconds)</label>
-                    <div class="settings-number-row">
-                        <input type="number" id="setting-llm-timeout" class="settings-number" min="10" max="600" step="5" inputmode="numeric" data-change-action="save-settings">
+                    <p class="settings-hint">Suggestions are reviewed in Assistant; nothing is hidden until Confirm.</p>
+                    <div class="settings-normalization">
+                        <h4>Dedup normalization</h4>
+                        <p class="settings-hint">Rules apply on the next Dedup run.</p>
+                        <div class="settings-subsection">
+                            <h5>Title ignore rules</h5>
+                            <p class="settings-hint">Patterns stripped before duplicate comparison. `*` is a wildcard; quotes are not needed. Defaults include common Apple Music suffixes.</p>
+                            <div id="dedup-list" class="dedup-list" aria-live="polite"></div>
+                            <div class="dedup-add-row">
+                                <input type="text" id="dedup-input" class="dropdown-search" placeholder='e.g. "(feat.*)"' maxlength="60" aria-label="New ignore rule">
+                                <button class="check-btn" id="dedup-add-btn" data-action="add-dedup-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
+                            </div>
+                            <span id="dedup-rules-status" class="settings-status" aria-live="polite"></span>
+                        </div>
+                        <div class="settings-subsection">
+                            <h5>Explicit word mappings</h5>
+                            <p class="settings-hint">Map censored forms containing `*` to clean words. Fully masked words such as `****` cannot be mapped.</p>
+                            <div id="explicit-list" class="dedup-list" aria-live="polite"></div>
+                            <div class="dedup-add-row explicit-add-row">
+                                <input type="text" id="explicit-censored-input" class="dropdown-search" placeholder='Censored' maxlength="60" aria-label="Censored form">
+                                <input type="text" id="explicit-clean-input" class="dropdown-search" placeholder='Uncensored' maxlength="60" aria-label="Clean word">
+                                <button class="check-btn" id="explicit-add-btn" data-action="add-explicit-map-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
+                            </div>
+                            <span id="explicit-status" class="settings-status" aria-live="polite"></span>
+                        </div>
                     </div>
                 </div>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-llm-note-backfill" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Use AI to fill missing artist notes</span>
-                        <span class="settings-toggle-desc">Last resort</span>
-                    </label>
-                </div>
-                <p class="settings-hint">When enabled, <strong>Fill missing notes</strong> asks the model for one short factual note only after MusicBrainz/Wikidata/Wikipedia and profile location+genre yield nothing. It sees structured facts plus SoundCloud profile copy (cleaned of promo/contact text) and, when web search is enabled, a few public search snippets.</p>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-web-search-backend">Web search</label>
-                    <span class="select-wrap"><select id="setting-web-search-backend" class="sort-select" data-change-action="save-settings">
-                        <option value="ddg">DuckDuckGo (no setup)</option>
-                        <option value="searxng">SearXNG</option>
-                        <option value="off">Off</option>
-                    </select></span>
-                    <p class="settings-hint">Lets the assistant look up facts that are not in your library (artist identity, official pages). Results are treated as untrusted text.</p>
-                </div>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-searxng-url">SearXNG URL</label>
-                    <input type="text" id="setting-searxng-url" class="settings-text" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" data-change-action="save-settings">
-                    <p class="settings-hint">Used when Web search is set to SearXNG. JSON output must be enabled on the instance.</p>
-                </div>
-                <div class="settings-maintenance">
-                    <button type="button" class="check-btn" data-action="test-assistant-connection"><span class="ui-icon ui-icon-globe" aria-hidden="true"></span>Test connection</button>
-                    <span id="assistant-test-status" class="settings-status" aria-live="polite"></span>
-                </div>
-            </div>
-            <div class="settings-section">
-                <h3><span class="ui-icon ui-icon-toolbox" aria-hidden="true"></span>Maintenance</h3>
-                <p class="settings-hint">Scans store every fetched release, then hide duplicates with the same title and release type (album/EP/single), or SoundCloud tracks already on an album. MusicBrainz wins over Apple Music/Bandcamp/SoundCloud, which only fill in releases MB doesn't cover (yet). Hidden duplicates stay reviewable under Hidden only.</p>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-dedup-date-window">Release date window</label>
-                    <div class="settings-number-row">
-                        <span class="settings-number-affix">±</span>
-                        <input type="number" id="setting-dedup-date-window" class="settings-number" min="0" max="30" step="1" value="1" inputmode="numeric" data-change-action="save-settings" aria-describedby="setting-dedup-date-window-hint">
-                        <span class="settings-number-affix">day(s)</span>
+            </details>
+            <details class="settings-section settings-details" id="settings-calendar-section" aria-label="Calendar">
+                <summary class="settings-summary"><span class="settings-summary-title">Calendar</span></summary>
+                <div class="settings-section-body">
+                    <p class="settings-hint">Reminders for subscribed calendars and downloaded .ics files cover upcoming releases with a full date; month/year-only releases are skipped.</p>
+                    <div class="settings-toggles">
+                        <label class="settings-toggle">
+                            <input type="checkbox" id="setting-cal-reminder-day-before" data-change-action="save-settings">
+                            <span class="settings-toggle-label">Remind me the day before</span>
+                            <span class="settings-toggle-desc">09:00 the day before</span>
+                        </label>
+                        <label class="settings-toggle">
+                            <input type="checkbox" id="setting-cal-reminder-release-day" data-change-action="save-settings">
+                            <span class="settings-toggle-label">Remind me on release day</span>
+                            <span class="settings-toggle-desc">09:00 on release day</span>
+                        </label>
                     </div>
-                    <p class="settings-hint" id="setting-dedup-date-window-hint">Date difference allowance for mostly SoundCloud releases that happens a few days ahead of official release date.</p>
+                    <p class="settings-hint">Subscribed calendars poll about every 30 minutes; new reminder choices apply on the next refresh.</p>
                 </div>
-                <div class="settings-maintenance">
-                    <button class="check-btn" data-action="run-dedup"><span class="ui-icon ui-icon-tool-calling" aria-hidden="true"></span>Run Dedup Now</button>
-                    <span id="dedup-status" class="settings-status"></span>
+            </details>
+            <details class="settings-section settings-details" aria-label="Integrations">
+                <summary class="settings-summary"><span class="ui-icon ui-icon-webhook-out" aria-hidden="true"></span><span class="settings-summary-title">Integrations</span></summary>
+                <div class="settings-section-body">
+                    <div class="settings-subsection" aria-label="Webhook">
+                        <h4>Webhook</h4>
+                        <p class="settings-hint">POST JSON after new-release scans or on release day. Failures are retried and logged, never fatal. The optional secret is sent as <code>X-Webhook-Secret</code>.</p>
+                        <div class="settings-field">
+                            <label class="settings-field-label" for="setting-webhook-url">Webhook URL <span class="settings-field-optional">(optional)</span></label>
+                            <input type="text" id="setting-webhook-url" class="settings-text" placeholder="https://example.com/hook" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                        </div>
+                        <div class="settings-field">
+                            <label class="settings-field-label" for="setting-webhook-secret">Secret <span class="settings-field-optional">(optional)</span></label>
+                            <input type="password" id="setting-webhook-secret" class="settings-text" placeholder="Sent as X-Webhook-Secret header" autocomplete="new-password" data-change-action="save-settings">
+                        </div>
+                        <div class="settings-toggles">
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="setting-webhook-on-scan" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Notify after scans</span>
+                            </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="setting-webhook-release-day" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Release-day notifications</span>
+                            </label>
+                        </div>
+                    </div>
                 </div>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-llm-dedup-suggestions" data-change-action="save-settings">
-                        <span class="settings-toggle-label">AI duplicate suggestions</span>
-                    </label>
-                </div>
-                <p class="settings-hint">When enabled, <strong>Run AI Dedup</strong> asks the assistant to compare likely-duplicate pairs in your library and propose hiding one of each pair. Nothing is hidden until you confirm a suggestion — requires the AI assistant to be configured.</p>
-                <div class="settings-maintenance">
-                    <button class="check-btn" id="ai-dedup-btn" data-action="run-ai-dedup"><span class="ui-icon ui-icon-memory-search" aria-hidden="true"></span>Run AI Dedup</button>
-                    <span id="ai-dedup-status" class="settings-status" aria-live="polite"></span>
-                </div>
-                <div id="ai-dedup-list" class="dedup-list" aria-live="polite"></div>
-            </div>
-            <div class="settings-section">
-                <h3><span class="ui-icon ui-icon-webhook-out" aria-hidden="true"></span>Webhook</h3>
-                <p class="settings-hint">POST JSON to an external service when scans find new releases or on release day. Delivery is retried on server errors and network failures, and webhook problems are only logged — never fatal. The optional secret is sent as the <code>X-Webhook-Secret</code> header.</p>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-webhook-url">Webhook URL <span class="settings-field-optional">(optional)</span></label>
-                    <input type="text" id="setting-webhook-url" class="settings-text" placeholder="https://example.com/hook" spellcheck="false" autocomplete="off" data-change-action="save-settings">
-                </div>
-                <div class="settings-field">
-                    <label class="settings-field-label" for="setting-webhook-secret">Secret <span class="settings-field-optional">(optional)</span></label>
-                    <input type="password" id="setting-webhook-secret" class="settings-text" placeholder="Sent as X-Webhook-Secret header" autocomplete="new-password" data-change-action="save-settings">
-                </div>
-                <div class="settings-toggles">
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-webhook-on-scan" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Notify after scans</span>
-                    </label>
-                    <label class="settings-toggle">
-                        <input type="checkbox" id="setting-webhook-release-day" data-change-action="save-settings">
-                        <span class="settings-toggle-label">Release-day notifications</span>
-                    </label>
-                </div>
-                <div class="settings-maintenance">
-                    <button class="check-btn" data-action="test-webhook"><span class="ui-icon ui-icon-webhook-out" aria-hidden="true"></span>Send test webhook</button>
-                    <span id="webhook-test-status" class="settings-status" aria-live="polite"></span>
-                </div>
-            </div>
-            <div class="settings-section">
-                <h3><span class="ui-icon ui-icon-keyword-search" aria-hidden="true"></span>Title ignore rules</h3>
-                <p class="settings-hint">These text will be stripped when running duplicate removal (Dedup) task. By default, apple Music suffix such as “ - Single” and " - EP", and "(DJ Mix)" are ignored. But you make your own rules! Using * as a wildcard works. Quotes are not needed.</p>
-                <div id="dedup-list" class="dedup-list" aria-live="polite"></div>
-                <div class="dedup-add-row">
-                    <input type="text" id="dedup-input" class="dropdown-search" placeholder='e.g. "(feat.*)"' maxlength="60" aria-label="New ignore rule">
-                    <button class="check-btn" id="dedup-add-btn" data-action="add-dedup-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
-                </div>
-                <span id="dedup-rules-status" class="settings-status" aria-live="polite"></span>
-            </div>
-            <div class="settings-section">
-                <h3>Explicit word mappings</h3>
-                <p class="settings-hint">Map the censored form (with *) from mostly Apple Music to the uncensored word for duplicate removal(dedup). Fully-masked words (“****”) can’t be mapped.</p>
-                <div id="explicit-list" class="dedup-list" aria-live="polite"></div>
-                <div class="dedup-add-row explicit-add-row">
-                    <input type="text" id="explicit-censored-input" class="dropdown-search" placeholder='Censored' maxlength="60" aria-label="Censored form">
-                    <input type="text" id="explicit-clean-input" class="dropdown-search" placeholder='Uncensored' maxlength="60" aria-label="Clean word">
-                    <button class="check-btn" id="explicit-add-btn" data-action="add-explicit-map-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
-                </div>
-                <span id="explicit-status" class="settings-status" aria-live="polite"></span>
-            </div>
-            <div class="settings-section">
-                <span id="settings-status" class="settings-status" aria-live="polite"></span>
-            </div>
+            </details>
+            <div class="settings-save-status"><span id="settings-status" class="settings-status" aria-live="polite"></span></div>
         </div>
     </div>
 
@@ -326,11 +362,11 @@
                 <div class="filters-row filters-row-scope">
                     <!-- Artist filter: searchable dropdown -->
                     <div class="filter-dropdown" id="artist-filter-wrapper">
-                        <button type="button" class="filter-btn" data-action="toggle-artist-dropdown" id="filter-artist-btn" aria-haspopup="listbox" aria-expanded="false">All Artists</button>
-                        <div class="dropdown-menu hidden" id="artist-dropdown-menu" role="listbox">
-                            <input type="text" class="dropdown-search" placeholder="Search artists..." id="artist-filter-search" data-input-action="filter-artist-list" aria-label="Search artists">
-                            <div class="dropdown-count" id="artist-dropdown-count"></div>
-                            <div class="dropdown-list" id="artist-dropdown-list"></div>
+                        <button type="button" class="filter-btn" data-action="toggle-artist-dropdown" id="filter-artist-btn" aria-haspopup="listbox" aria-controls="artist-dropdown-list" aria-expanded="false">All Artists</button>
+                        <div class="dropdown-menu hidden" id="artist-dropdown-menu">
+                            <input type="text" class="dropdown-search" placeholder="Search artists..." id="artist-filter-search" data-input-action="filter-artist-list" aria-label="Search artists" role="combobox" aria-controls="artist-dropdown-list" aria-expanded="true" aria-autocomplete="list">
+                            <div class="dropdown-count" id="artist-dropdown-count" aria-live="polite"></div>
+                            <div class="dropdown-list" id="artist-dropdown-list" role="listbox" aria-label="Artist filter options"></div>
                         </div>
                     </div>
 
@@ -485,11 +521,11 @@
             <div id="search-more-wrap" class="search-more-wrap hidden"><button class="check-btn" id="search-more-btn">Show more</button></div>
             <div class="artists-header-row">
                 <div class="filter-dropdown" id="tracked-filter-wrapper">
-                    <button type="button" class="filter-btn" data-action="toggle-tracked-dropdown" id="filter-tracked-btn" aria-haspopup="listbox" aria-expanded="false">All tracked artists</button>
-                    <div class="dropdown-menu hidden" id="tracked-dropdown-menu" role="listbox">
-                        <input type="text" class="dropdown-search" placeholder="Search artists..." id="tracked-filter-search" data-input-action="filter-tracked-list" aria-label="Search tracked artists">
-                        <div class="dropdown-count" id="tracked-dropdown-count"></div>
-                        <div class="dropdown-list" id="tracked-dropdown-list"></div>
+                    <button type="button" class="filter-btn" data-action="toggle-tracked-dropdown" id="filter-tracked-btn" aria-haspopup="listbox" aria-controls="tracked-dropdown-list" aria-expanded="false">All tracked artists</button>
+                    <div class="dropdown-menu hidden" id="tracked-dropdown-menu">
+                        <input type="text" class="dropdown-search" placeholder="Search artists..." id="tracked-filter-search" data-input-action="filter-tracked-list" aria-label="Search tracked artists" role="combobox" aria-controls="tracked-dropdown-list" aria-expanded="true" aria-autocomplete="list">
+                        <div class="dropdown-count" id="tracked-dropdown-count" aria-live="polite"></div>
+                        <div class="dropdown-list" id="tracked-dropdown-list" role="listbox" aria-label="Tracked artist filter options"></div>
                     </div>
                 </div>
                 <div class="import-export-bar">

@@ -482,8 +482,6 @@ const ACTIONS = {
   "test-assistant-connection": () => testAssistantConnection(),
   "run-dedup": () => runDedup(),
   "run-ai-dedup": () => runAiDedup(),
-  "confirm-dedup-suggestion": el => confirmDedupSuggestion(Number(el.dataset.id)),
-  "dismiss-dedup-suggestion": el => dismissDedupSuggestion(Number(el.dataset.id)),
   "test-webhook": () => testWebhook(),
   "add-dedup-rule": () => addDedupRule(),
   "add-explicit-map-rule": () => addExplicitMapRule(),
@@ -612,6 +610,7 @@ function closeArtistDropdown() {
   filterArtistBtn.setAttribute("aria-expanded", "false");
   filterArtistBtn.style.borderColor = "";
   _dropdownFocusIdx = -1;
+  _updateDropdownActiveDescendant(artistDropdownList, artistFilterSearch, _dropdownFocusIdx, "artist-dropdown-option");
 }
 
 // Close dropdown when clicking outside / Esc
@@ -644,6 +643,24 @@ let _dropdownFocusIdx = -1;
 let _dropdownItems = []; // {id, name}
 let _filterDebounce = null;
 
+function _dropdownOptionHtml(prefix, action, idx, id, selectedId, focusIdx, content, title = "") {
+  const selected = String(id) === String(selectedId || "");
+  const activeClass = idx === focusIdx ? " active" : "";
+  const titleAttr = title ? ` title="${esc(title)}"` : "";
+  return `<div class="dropdown-item${activeClass}" id="${prefix}-${idx}" role="option" aria-selected="${selected}" data-idx="${idx}"${dataAttrs({ action, id })}${titleAttr}>${content}</div>`;
+}
+
+function _updateDropdownActiveDescendant(list, input, focusIdx, prefix) {
+  const option = focusIdx >= 0 ? list.querySelector(`#${prefix}-${focusIdx}`) : null;
+  if (option) {
+    list.setAttribute("aria-activedescendant", option.id);
+    input.setAttribute("aria-activedescendant", option.id);
+  } else {
+    list.removeAttribute("aria-activedescendant");
+    input.removeAttribute("aria-activedescendant");
+  }
+}
+
 function renderArtistDropdown() {
   // Use local cache (already refreshed periodically) — no fetch per keystroke
   const q = artistFilterSearch.value.trim().toLowerCase();
@@ -657,13 +674,13 @@ function renderArtistDropdown() {
   const countEl = document.getElementById("artist-dropdown-count");
   if (countEl) countEl.textContent = filtered.length ? `${filtered.length} of ${data.length}` : (data.length ? "No matches" : "No artists tracked");
 
-  let html = `<div class="dropdown-item ${!activeArtistFilterId ? 'active' : ''}" role="option" data-idx="0"${dataAttrs({ action: "select-artist", id: "" })}><em>All Artists</em></div>`;
-  html += `<div class="dropdown-item ${activeArtistFilterId === 'favorites' ? 'active' : ''}" role="option" data-idx="1"${dataAttrs({ action: "select-artist", id: "favorites" })} title="Favourites">★ Favourites</div>`;
+  let html = _dropdownOptionHtml("artist-dropdown-option", "select-artist", 0, "", activeArtistFilterId, _dropdownFocusIdx, "<em>All Artists</em>");
+  html += _dropdownOptionHtml("artist-dropdown-option", "select-artist", 1, "favorites", activeArtistFilterId, _dropdownFocusIdx, "★ Favourites", "Favourites");
   filtered.forEach((a, i) => {
-    const activeClass = String(a.id) === String(activeArtistFilterId) ? " active" : "";
-    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 2}"${dataAttrs({ action: "select-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
+    html += _dropdownOptionHtml("artist-dropdown-option", "select-artist", i + 2, String(a.id), activeArtistFilterId, _dropdownFocusIdx, esc(a.name), a.name);
   });
   artistDropdownList.innerHTML = html || '<p class="status-msg">No artists tracked yet.</p>';
+  _updateDropdownActiveDescendant(artistDropdownList, artistFilterSearch, _dropdownFocusIdx, "artist-dropdown-option");
 }
 
 function handleDropdownKey(e) {
@@ -678,6 +695,7 @@ function handleDropdownKey(e) {
     el.classList.toggle("active", Number(el.dataset.idx) === _dropdownFocusIdx);
     if (Number(el.dataset.idx) === _dropdownFocusIdx) el.scrollIntoView({ block: "nearest" });
   });
+  _updateDropdownActiveDescendant(artistDropdownList, artistFilterSearch, _dropdownFocusIdx, "artist-dropdown-option");
 }
 
 function filterArtistList() {
@@ -760,6 +778,7 @@ function closeTrackedDropdown() {
     filterTrackedBtn.style.borderColor = "";
   }
   _trackedFocusIdx = -1;
+  _updateDropdownActiveDescendant(trackedDropdownList, trackedFilterSearch, _trackedFocusIdx, "tracked-dropdown-option");
 }
 
 function renderTrackedDropdown() {
@@ -774,13 +793,13 @@ function renderTrackedDropdown() {
   const countEl = document.getElementById("tracked-dropdown-count");
   if (countEl) countEl.textContent = filtered.length ? `${filtered.length} of ${data.length}` : (data.length ? "No matches" : "No artists tracked");
 
-  let html = `<div class="dropdown-item ${!activeTrackedFilterId ? 'active' : ''}" role="option" data-idx="0"${dataAttrs({ action: "select-tracked-artist", id: "" })}><em>${esc(_trackedAllLabel())}</em></div>`;
-  html += `<div class="dropdown-item ${activeTrackedFilterId === 'favorites' ? 'active' : ''}" role="option" data-idx="1"${dataAttrs({ action: "select-tracked-artist", id: "favorites" })} title="Favourites">★ Favourites</div>`;
+  let html = _dropdownOptionHtml("tracked-dropdown-option", "select-tracked-artist", 0, "", activeTrackedFilterId, _trackedFocusIdx, `<em>${esc(_trackedAllLabel())}</em>`);
+  html += _dropdownOptionHtml("tracked-dropdown-option", "select-tracked-artist", 1, "favorites", activeTrackedFilterId, _trackedFocusIdx, "★ Favourites", "Favourites");
   filtered.forEach((a, i) => {
-    const activeClass = String(a.id) === String(activeTrackedFilterId) ? " active" : "";
-    html += `<div class="dropdown-item${activeClass}" role="option" data-idx="${i + 2}"${dataAttrs({ action: "select-tracked-artist", id: a.id })} title="${esc(a.name)}">${esc(a.name)}</div>`;
+    html += _dropdownOptionHtml("tracked-dropdown-option", "select-tracked-artist", i + 2, String(a.id), activeTrackedFilterId, _trackedFocusIdx, esc(a.name), a.name);
   });
   trackedDropdownList.innerHTML = html || '<p class="status-msg">No artists tracked yet.</p>';
+  _updateDropdownActiveDescendant(trackedDropdownList, trackedFilterSearch, _trackedFocusIdx, "tracked-dropdown-option");
 }
 
 function handleTrackedDropdownKey(e) {
@@ -795,6 +814,7 @@ function handleTrackedDropdownKey(e) {
     el.classList.toggle("active", Number(el.dataset.idx) === _trackedFocusIdx);
     if (Number(el.dataset.idx) === _trackedFocusIdx) el.scrollIntoView({ block: "nearest" });
   });
+  _updateDropdownActiveDescendant(trackedDropdownList, trackedFilterSearch, _trackedFocusIdx, "tracked-dropdown-option");
 }
 
 function filterTrackedList() {
@@ -1199,7 +1219,7 @@ function _releaseSkeletonHTML() {
 function _renderReleaseCards(releases) {
   // The Today divider is injected once, immediately before the first release
   // that is not in the future. On the default date sort the server orders
-  // upcoming releases soonest-first above today and past releases
+  // upcoming releases newest-first above today and today/past releases
   // newest-first below it, so that is exactly the future/past boundary. Other
   // sorts interleave future and past, so the divider is omitted for them.
   let html = "";
@@ -2014,9 +2034,45 @@ async function unhideRelease(id, el) {
 }
 
 async function markAllReleasesSeen() {
-  await apiRaw("/api/releases/all_seen", { method: "POST", allowError: true });
-  updateUnseenBadge();
-  loadReleases();
+  const button = document.getElementById("markallasseen");
+  if (button) button.disabled = true;
+  const params = _releaseFilterParams();
+  // Sorting is presentation-only and is not part of the write scope.
+  params.delete("sort");
+
+  try {
+    const data = await api(`/api/releases/all_seen?${params}`, { method: "POST" });
+    const ids = Array.isArray(data.ids) ? data.ids.map(String) : [];
+    const changed = Number(data.changed) || 0;
+    if (!changed || !ids.length) {
+      showToast("No unseen releases match the current feed filters.");
+      updateUnseenBadge();
+      return;
+    }
+
+    await loadReleases();
+    showToast(
+      `${changed} release(s) matching the current feed filters marked as seen.`,
+      "Undo",
+      async () => {
+        try {
+          const undoData = await api("/api/releases/all_seen/undo", { method: "POST", json: { ids } });
+          const restored = Number(undoData.changed) || 0;
+          await loadReleases();
+          showToast(restored
+            ? `${restored} release(s) restored to unseen.`
+            : "No matching seen releases were restored.");
+        } catch {
+          showToast("Couldn't undo the scoped Seen action. Try again.");
+        }
+      },
+      10000
+    );
+  } catch {
+    showToast("Couldn't mark matching releases as seen. Try again.");
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 function updateUnseenBadge() {

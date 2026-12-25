@@ -14,7 +14,7 @@ from typing import Optional
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
-from fastapi import FastAPI, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -2283,9 +2283,54 @@ async def unhide_release(release_id: int):
     return {"status": "visible"}
 
 @app.post("/api/releases/all_seen")
-async def mark_all_seen():
-    db.mark_all_releases_seen()  # Custom function to update all releases
-    return {"status": "ok"}
+async def mark_all_seen(
+    artist_id: Optional[int] = Query(None),
+    type: Optional[str] = Query(None),
+    unseen_only: bool = Query(False),
+    include_hidden: bool = Query(False),
+    hidden_only: bool = Query(False),
+    hidden_reason: str = Query(""),
+    q: str = Query(""),
+    when: str = Query(""),
+    source: str = Query(""),
+    unseen_bucket: str = Query(""),
+    favorites: bool = Query(False),
+    date_from: str = Query(""),
+    date_to: str = Query(""),
+):
+    filters = _release_filter_args(
+        artist_id=artist_id,
+        type=type,
+        # The action is deliberately a seen-action, not a feed visibility filter:
+        # never rewrite rows that were already notified, even when the feed shows them.
+        unseen_only=True,
+        include_hidden=include_hidden,
+        hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
+        q=q,
+        when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites,
+    )
+    # mark_releases_seen_in_scope already forces unseen_only=True internally;
+    # _release_filter_args returns that key for feed queries, but the DB bulk
+    # helper does not accept it as a keyword argument.
+    filters.pop("unseen_only", None)
+    filters["date_from"] = date_from.strip()
+    filters["date_to"] = date_to.strip()
+    changed_ids = db.mark_releases_seen_in_scope(**filters)
+    return {"status": "ok", "changed": len(changed_ids), "ids": changed_ids}
+
+
+class BulkSeenUndoRequest(BaseModel):
+    ids: list[int]
+
+
+@app.post("/api/releases/all_seen/undo")
+async def undo_all_seen(request: BulkSeenUndoRequest):
+    changed_ids = db.unmark_releases_seen(request.ids)
+    return {"status": "ok", "changed": len(changed_ids), "ids": changed_ids}
     
 @app.get("/api/unseen_count")
 async def get_unseen_count():
@@ -3005,6 +3050,8 @@ _release_check_state = {
     "warnings": [],
     "summary": [],
     "failed": [],
+    "failed_ids": [],
+    "selected_failed_ids": [],
     "total_new": 0,
     "error": "",
     "started_at": "",
@@ -3019,6 +3066,8 @@ def _release_check_snapshot() -> dict:
     state["warnings"] = list(state.get("warnings") or [])
     state["summary"] = list(state.get("summary") or [])
     state["failed"] = list(state.get("failed") or [])
+    state["failed_ids"] = list(state.get("failed_ids") or [])
+    state["selected_failed_ids"] = list(state.get("selected_failed_ids") or [])
     return state
 
 
@@ -3027,12 +3076,17 @@ def _begin_release_check_state(
     skip: int = 0,
     artist_id: int | None = None,
     favorites: bool = False,
+    failed_ids: list[int] | None = None,
     source: str = "",
 ) -> int:
     global _release_check_seq
     _release_check_seq += 1
     run_id = _release_check_seq
-    scope = "artist" if artist_id is not None else ("favorites" if favorites else "all")
+    scope = (
+        "failed"
+        if failed_ids is not None
+        else ("artist" if artist_id is not None else ("favorites" if favorites else "all"))
+    )
     _release_check_state.update({
         "run_id": run_id,
         "running": True,
@@ -3048,6 +3102,8 @@ def _begin_release_check_state(
         "warnings": [],
         "summary": [],
         "failed": [],
+        "failed_ids": [],
+        "selected_failed_ids": list(failed_ids or []),
         "total_new": 0,
         "error": "",
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -3080,6 +3136,8 @@ def _record_release_check_event(event: dict, run_id: int | None = None) -> None:
         summary = event.get("summary") or []
         state["summary"] = summary
         state["failed"] = list(event.get("failed") or [])
+        state["failed_ids"] = list(event.get("failed_ids") or [])
+        state["selected_failed_ids"] = list(event.get("selected_failed_ids") or [])
         state["message"] = str(event.get("message") or "")
         state["total_new"] = sum(
             len(entry.get("new_releases") or []) for entry in summary
@@ -3093,20 +3151,47 @@ async def _iter_check_events(
     skip: int = 0,
     artist_id: Optional[int] = None,
     favorites: bool = False,
+    failed_ids: list[int] | None = None,
 ):
     all_artists = db.get_all_artists()
+    selected_failed_ids = list(dict.fromkeys(failed_ids or [])) if failed_ids is not None else []
 
     # A full scan skips archived artists; checking one artist explicitly is
     # a manual override, so it runs even when that artist is archived.
-    if favorites:
+    if failed_ids is not None:
+        wanted = set(selected_failed_ids)
+        artists = [a for a in all_artists if a["id"] in wanted]
+        missing_ids = sorted(wanted - {a["id"] for a in artists})
+        if missing_ids:
+            yield {
+                "type": "error",
+                "message": (
+                    "Selected artist(s) not found: "
+                    + ", ".join(str(artist_id) for artist_id in missing_ids)
+                    + ". No artists were checked."
+                ),
+                "summary": [],
+                "failed": [],
+                "failed_ids": [],
+                "selected_failed_ids": selected_failed_ids,
+                "missing_ids": missing_ids,
+            }
+            return
+    elif favorites:
         artists = [a for a in all_artists if a.get("favorite") and not a.get("archived")]
         if not artists:
-            yield {"type": "done", "message": "No favourite artists to check.", "summary": []}
+            yield {
+                "type": "done", "message": "No favourite artists to check.", "summary": [],
+                "failed": [], "failed_ids": [], "selected_failed_ids": [],
+            }
             return
     elif artist_id is not None:
         artists = [a for a in all_artists if a["id"] == artist_id]
         if not artists:
-            yield {"type": "done", "message": "Artist not found.", "summary": []}
+            yield {
+                "type": "done", "message": "Artist not found.", "summary": [],
+                "failed": [], "failed_ids": [], "selected_failed_ids": [],
+            }
             return
     else:
         artists = [a for a in all_artists if not a.get("archived")]
@@ -3121,7 +3206,11 @@ async def _iter_check_events(
     _add_log("INFO", f"Starting scan for {total} artist(s) (skip={skip}) — enabled sources: {', '.join(s.upper() for s in _enabled_sources())}")
 
     if total == 0 or skip >= total:
-        yield {"type": "done", "message": "No artists to check.", "summary": [], "skip": skip, "total_checked": 0}
+        yield {
+            "type": "done", "message": "No artists to check.", "summary": [],
+            "skip": skip, "total_checked": 0, "failed": [], "failed_ids": [],
+            "selected_failed_ids": selected_failed_ids,
+        }
         return
 
     summary: list[dict] = []
@@ -3254,6 +3343,8 @@ async def _iter_check_events(
         "message": done_msg,
         "summary": summary,
         "failed": failed_names,
+        "failed_ids": [a["id"] for a in failed_artists],
+        "selected_failed_ids": selected_failed_ids,
     }
 
 
@@ -3263,11 +3354,12 @@ async def _run_release_check_background(
     skip: int = 0,
     artist_id: int | None = None,
     favorites: bool = False,
+    failed_ids: list[int] | None = None,
 ) -> None:
     global _release_check_task
     try:
         async for event in _iter_check_events(
-            skip=skip, artist_id=artist_id, favorites=favorites
+            skip=skip, artist_id=artist_id, favorites=favorites, failed_ids=failed_ids
         ):
             _record_release_check_event(event, run_id)
     except asyncio.CancelledError:
@@ -3292,18 +3384,29 @@ def _start_background_release_check(
     skip: int = 0,
     artist_id: int | None = None,
     favorites: bool = False,
+    failed_ids: list[int] | None = None,
 ) -> bool:
     global _release_check_task
+    if failed_ids is not None:
+        failed_ids = list(dict.fromkeys(failed_ids))
+        if not failed_ids or artist_id is not None or favorites:
+            raise ValueError(
+                "failed_ids requires a non-empty unique set and cannot be combined with artist_id or favorites"
+            )
+        if any(selected_id <= 0 for selected_id in failed_ids):
+            raise ValueError("failed_ids must contain only positive artist IDs")
     if _release_check_task is not None and not _release_check_task.done():
         return False
     if _release_check_state["running"]:
         return False
     run_id = _begin_release_check_state(
-        skip=skip, artist_id=artist_id, favorites=favorites, source="assistant"
+        skip=skip, artist_id=artist_id, favorites=favorites,
+        failed_ids=failed_ids, source="assistant"
     )
     _release_check_task = asyncio.create_task(
         _run_release_check_background(
-            run_id, skip=skip, artist_id=artist_id, favorites=favorites
+            run_id, skip=skip, artist_id=artist_id, favorites=favorites,
+            failed_ids=failed_ids
         )
     )
     return True
@@ -3368,6 +3471,9 @@ def _release_check_tool_payload(**extra) -> dict:
         "new_releases_truncated": new_truncated,
         "failed_count": len(failed),
         "failed": list(failed[:failed_limit]),
+        # Display names may be capped, but Retry Failed must receive every ID.
+        "failed_ids": list(state.get("failed_ids") or []),
+        "selected_failed_ids": list(state.get("selected_failed_ids") or []),
         "failed_truncated": len(failed) > failed_limit,
         "error": state.get("error") or "",
         "started_at": state.get("started_at") or "",
@@ -3380,6 +3486,7 @@ def _release_check_tool_payload(**extra) -> dict:
 async def _assistant_run_release_check(
     favorites_only: bool = False,
     artist_id: int | None = None,
+    failed_ids: list[int] | None = None,
     wait_seconds: int = 120,
 ) -> dict:
     already_running = bool(_release_check_state["running"]) or bool(
@@ -3388,7 +3495,7 @@ async def _assistant_run_release_check(
     started = False
     if not already_running:
         started = _start_background_release_check(
-            favorites=bool(favorites_only), artist_id=artist_id
+            favorites=bool(favorites_only), artist_id=artist_id, failed_ids=failed_ids
         )
         already_running = not started
     if wait_seconds:
@@ -3411,7 +3518,24 @@ async def _assistant_release_check_status(wait_seconds: int = 0) -> dict:
 
 
 @app.get("/api/check")
-async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(None), favorites: bool = Query(False)):
+async def check_releases(
+    skip: int = Query(0),
+    artist_id: Optional[int] = Query(None),
+    favorites: bool = Query(False),
+    failed_ids: Optional[list[int]] = Query(None),
+):
+    if failed_ids is not None:
+        failed_ids = list(dict.fromkeys(failed_ids))
+        if not failed_ids or artist_id is not None or favorites:
+            raise HTTPException(
+                status_code=400,
+                detail="failed_ids requires a non-empty unique set and cannot be combined with artist_id or favorites",
+            )
+        if any(selected_id <= 0 for selected_id in failed_ids):
+            raise HTTPException(
+                status_code=400,
+                detail="failed_ids must contain only positive artist IDs",
+            )
     async def event_stream():
         if _release_check_task is not None and not _release_check_task.done():
             yield _sse({
@@ -3423,13 +3547,18 @@ async def check_releases(skip: int = Query(0), artist_id: Optional[int] = Query(
             })
             return
         run_id = _begin_release_check_state(
-            skip=skip, artist_id=artist_id, favorites=favorites, source="ui"
+            skip=skip, artist_id=artist_id, favorites=favorites,
+            failed_ids=failed_ids, source="ui"
         )
         finished = False
         try:
             async for event in _iter_check_events(
-                skip=skip, artist_id=artist_id, favorites=favorites
+                skip=skip, artist_id=artist_id, favorites=favorites, failed_ids=failed_ids
             ):
+                if failed_ids is not None and event.get("type") != "done":
+                    # While a retry is running, selected_failed_ids identifies the
+                    # exact target set; failed_ids remains the set that actually failed.
+                    event["selected_failed_ids"] = failed_ids
                 _record_release_check_event(event, run_id)
                 if event.get("type") in ("done", "error"):
                     finished = True
@@ -3456,7 +3585,14 @@ async def check_status():
     """
     state = _release_check_snapshot()
     artist_name = ""
-    if state.get("artist_id"):
+    if state.get("scope") == "failed":
+        names = []
+        for artist_id in state.get("selected_failed_ids") or []:
+            artist = db.get_artist_by_id(artist_id)
+            if artist:
+                names.append(str(artist.get("name") or ""))
+        artist_name = ", ".join(names)
+    elif state.get("artist_id"):
         artist = db.get_artist_by_id(state["artist_id"])
         if artist:
             artist_name = str(artist.get("name") or "")
@@ -3472,7 +3608,10 @@ async def check_status():
         "message": state.get("message") or "",
         "total_new": state.get("total_new") or 0,
         "summary": state.get("summary") or [],
+        "failed_count": len(state.get("failed") or []),
         "failed": state.get("failed") or [],
+        "failed_ids": state.get("failed_ids") or [],
+        "selected_failed_ids": state.get("selected_failed_ids") or [],
         "error": state.get("error") or "",
         "started_at": state.get("started_at") or "",
         "finished_at": state.get("finished_at") or "",

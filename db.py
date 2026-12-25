@@ -1081,13 +1081,14 @@ _RELEASE_DATE_SORT = (
 )
 
 
-# Feed ordering. The default "date" ordering is a timeline: upcoming releases
-# soonest-first above the Today divider, then past releases newest-first. Each
-# mode has a total order (id tiebreaker) so keyset cursors stay unambiguous.
+# Feed ordering. The default "date" ordering is newest-first in both timeline
+# sections: upcoming releases appear above the Today divider with the latest
+# dates first, then today and past releases newest-first. Each mode has a total
+# order (id tiebreaker) so keyset cursors stay unambiguous.
 _DATE_PHASE = "(CASE WHEN r.release_date > ? THEN 0 ELSE 1 END)"
 _DATE_ORDER = (
     " ORDER BY " + _DATE_PHASE + " ASC,"
-    " CASE WHEN r.release_date > ? THEN r.release_date END ASC,"
+    " CASE WHEN r.release_date > ? THEN r.release_date END DESC,"
     " CASE WHEN r.release_date <= ? THEN r.release_date END DESC,"
     " r.first_seen_at DESC, r.id DESC"
 )
@@ -1271,7 +1272,7 @@ def get_releases(
             if c_phase == "0":
                 query += (
                     f" AND ({_DATE_PHASE} > 0 OR ({_DATE_PHASE} = 0 AND"
-                    f" (r.release_date > ? OR ({tail}))))"
+                    f" (r.release_date < ? OR ({tail}))))"
                 )
                 params.extend([
                     today, today, c_date, c_date, c_time, c_time, c_id,
@@ -1788,10 +1789,80 @@ def hide_lower_priority_title_duplicates(artist_id: int, source: str) -> int:
     return hidden
 
 
-def mark_all_releases_seen():
+def mark_releases_seen_in_scope(
+    artist_id: int | None = None,
+    release_type: list[str] | None = None,
+    include_hidden: bool = False,
+    hidden_only: bool = False,
+    hidden_reason: str = "",
+    q: str = "",
+    when: str = "",
+    source: str = "",
+    unseen_bucket: str = "",
+    favorites_only: bool = False,
+    date_from: str = "",
+    date_to: str = "",
+) -> list[int]:
+    """Mark only currently unseen releases matching the feed scope.
+
+    The SELECT and UPDATE use the same shared filter builder as the feed. The
+    UPDATE also checks notified=0 so concurrent or repeated calls cannot report
+    rows that were already seen. RETURNING gives the exact changed IDs for undo.
+    """
+    clause, params = _release_filters(
+        artist_id=artist_id,
+        release_type=release_type,
+        unseen_only=True,
+        include_hidden=include_hidden,
+        hidden_only=hidden_only,
+        hidden_reason=hidden_reason,
+        q=q,
+        when=when,
+        source=source,
+        unseen_bucket=unseen_bucket,
+        favorites_only=favorites_only,
+        date_from=date_from,
+        date_to=date_to,
+    )
     conn = get_db()
-    conn.execute("UPDATE releases SET notified = 1")
+    rows = conn.execute(
+        "SELECT r.id FROM releases r JOIN artists a ON r.artist_id = a.id"
+        + clause
+        + " ORDER BY r.id",
+        params,
+    ).fetchall()
+    ids = [row["id"] for row in rows]
+    changed_ids: list[int] = []
+    # Keep each statement below SQLite's bound-parameter limit for large feeds.
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        updated = conn.execute(
+            f"UPDATE releases SET notified = 1 "
+            f"WHERE notified = 0 AND id IN ({placeholders}) RETURNING id",
+            chunk,
+        ).fetchall()
+        changed_ids.extend(row["id"] for row in updated)
     _maybe_commit()
+    return sorted(changed_ids)
+
+
+def unmark_releases_seen(release_ids: list[int]) -> list[int]:
+    """Reset notified only for the supplied IDs that were actually seen."""
+    ids = list(dict.fromkeys(int(release_id) for release_id in release_ids))
+    conn = get_db()
+    changed_ids: list[int] = []
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        updated = conn.execute(
+            f"UPDATE releases SET notified = 0 "
+            f"WHERE notified = 1 AND id IN ({placeholders}) RETURNING id",
+            chunk,
+        ).fetchall()
+        changed_ids.extend(row["id"] for row in updated)
+    _maybe_commit()
+    return sorted(changed_ids)
 
 
 

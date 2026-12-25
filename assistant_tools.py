@@ -1266,17 +1266,32 @@ async def tool_get_note_backfill_status(wait_seconds=0) -> dict:
 async def tool_run_release_check(
     favorites_only=False,
     artist_id=None,
+    failed_ids=None,
     wait_seconds=120,
 ) -> dict:
     favorites = _parse_bool(favorites_only, False)
     aid = _parse_id(artist_id, "artist_id")
     if favorites and aid is not None:
         raise ValueError("Use either favorites_only or artist_id, not both")
+    parsed_failed_ids = None
+    if failed_ids is not None:
+        if not isinstance(failed_ids, list) or not failed_ids:
+            raise ValueError("failed_ids must be a non-empty array of artist IDs")
+        if favorites or aid is not None:
+            raise ValueError("failed_ids cannot be combined with favorites_only or artist_id")
+        parsed_failed_ids = []
+        for value in failed_ids:
+            failed_id = _parse_int(value, "failed_ids", minimum=1)
+            if failed_id is None:
+                raise ValueError("failed_ids must contain positive artist IDs")
+            if failed_id not in parsed_failed_ids:
+                parsed_failed_ids.append(failed_id)
     wait = _parse_wait_seconds(wait_seconds, default=120)
     return await _invoke_action(
         "run_release_check",
         favorites_only=favorites,
         artist_id=aid,
+        failed_ids=parsed_failed_ids,
         wait_seconds=wait,
     )
 
@@ -1633,7 +1648,8 @@ _TOOLS = (
             "background and wait up to wait_seconds for it. Returns progress or "
             "the final summary: total new releases found, their artist/titles, "
             "and artists that failed. Use only when the user asks to check/scan "
-            "for new releases. If running=true after the wait, call "
+            "for new releases or to retry only the previous failed artists. If "
+            "running=true after the wait, call "
             "get_release_check_status."
         ),
         "permission": "action",
@@ -1642,6 +1658,7 @@ _TOOLS = (
             "properties": {
                 "favorites_only": {"type": "boolean", "description": "Only check favourite artists (default false: all active artists)."},
                 "artist_id": {"type": "integer", "minimum": 1, "description": "Optional internal artist ID to check just one artist."},
+                "failed_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "description": "Retry only these stored failed artist IDs; cannot be combined with favorites_only or artist_id."},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 300, "description": "Seconds to wait for completion (default 120)."},
             },
         },
