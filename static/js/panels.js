@@ -1,6 +1,7 @@
 // --- Logs Panel ---
 const logsPanel = document.getElementById("logs-panel");
 const logsContainer = document.getElementById("logs-container");
+const assistantPanel = document.getElementById("assistant-panel");
 const panelScrim = document.getElementById("panel-scrim");
 let logsAutoScroll = true;
 let logsRefreshTimer = null;
@@ -11,6 +12,18 @@ let _lastFocusedEl = null;
 const DEDUP_DATE_WINDOW_DEFAULT = 1;
 const DEDUP_DATE_WINDOW_MAX = 30;
 const PORT_DEFAULT = 7070;
+const LLM_BASE_URL_DEFAULT = "http://127.0.0.1:11434/v1";
+const LLM_TIMEOUT_DEFAULT = 180;
+const LLM_TIMEOUT_MIN = 10;
+const LLM_TIMEOUT_MAX = 600;
+const WEB_SEARCH_BACKEND_DEFAULT = "ddg";
+const SEARXNG_URL_DEFAULT = "http://127.0.0.1:8080";
+const WEB_SEARCH_BACKENDS = ["ddg", "searxng", "off"];
+
+function normalizeWebSearchBackend(value) {
+  const backend = String(value || "").trim().toLowerCase();
+  return WEB_SEARCH_BACKENDS.includes(backend) ? backend : WEB_SEARCH_BACKEND_DEFAULT;
+}
 
 function normalizeDedupDateWindow(value) {
   const parsed = parseInt(value, 10);
@@ -24,16 +37,39 @@ function normalizePort(value) {
   return parsed;
 }
 
-function updateScrim() {
-  const anyOpen = !logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden");
-  panelScrim.classList.toggle("hidden", !anyOpen);
+function normalizeLlmTimeout(value) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return LLM_TIMEOUT_DEFAULT;
+  return Math.max(LLM_TIMEOUT_MIN, Math.min(parsed, LLM_TIMEOUT_MAX));
 }
+
+// Side panels sit beside the page on wide screens: the body gains right
+// padding the width of the open panel, so the sticky header and main content
+// shift into the remaining space instead of being covered. On narrow screens
+// they stay fixed overlays with the dimming scrim. Called from every
+// open/close path; resize re-runs it so the layout follows the breakpoint.
+const SIDE_PANEL_NARROW_MAX = 900;
+
+function updateSidePanels() {
+  const open = !logsPanel.classList.contains("hidden") ? "logs"
+    : !settingsPanel.classList.contains("hidden") ? "settings"
+    : !assistantPanel.classList.contains("hidden") ? "assistant"
+    : "";
+  const expanded = open !== "" && window.innerWidth > SIDE_PANEL_NARROW_MAX;
+  document.body.classList.toggle("side-panel-open", expanded);
+  document.body.classList.toggle("panel-logs", expanded && open === "logs");
+  document.body.classList.toggle("panel-settings", expanded && open === "settings");
+  document.body.classList.toggle("panel-assistant", expanded && open === "assistant");
+  panelScrim.classList.toggle("hidden", open === "" || expanded);
+}
+window.addEventListener("resize", updateSidePanels);
 
 function closeSidePanels() {
   logsPanel.classList.add("hidden");
   settingsPanel.classList.add("hidden");
+  assistantPanel.classList.add("hidden");
   stopLogsRefresh();
-  updateScrim();
+  updateSidePanels();
   if (_lastFocusedEl) _lastFocusedEl.focus();
 }
 window.closeSidePanels = closeSidePanels;
@@ -45,14 +81,15 @@ function toggleLogsPanel() {
   if (hidden) {
     _lastFocusedEl = document.activeElement;
     settingsPanel.classList.add("hidden");
+    assistantPanel.classList.add("hidden");
     logsPanel.classList.remove("hidden");
-    updateScrim();
+    updateSidePanels();
     startLogsRefresh();
     logsPanel.querySelector(".popup-close-btn").focus();
   } else {
     logsPanel.classList.add("hidden");
     stopLogsRefresh();
-    updateScrim();
+    updateSidePanels();
   }
 }
 
@@ -144,23 +181,29 @@ function toggleSettingsPanel() {
   if (hidden) {
     _lastFocusedEl = document.activeElement;
     logsPanel.classList.add("hidden");
+    assistantPanel.classList.add("hidden");
     stopLogsRefresh();
     settingsPanel.classList.remove("hidden");
-    updateScrim();
+    updateSidePanels();
     loadSettings();
     settingsPanel.querySelector(".popup-close-btn").focus();
   } else {
     settingsPanel.classList.add("hidden");
-    updateScrim();
+    updateSidePanels();
   }
 }
 
-// Close settings when clicking outside
+// Close settings when clicking outside — overlay mode only. When the panel
+// sits beside the page, clicking the content shouldn't dismiss it.
 document.addEventListener("click", e => {
   if (!settingsPanel.classList.contains("hidden")) {
+    // This shortcut lives in the assistant panel and opens Settings during
+    // the same click; don't immediately treat it as an outside click.
+    if (e.target.closest && e.target.closest('[data-action="assistant-open-settings"]')) return;
+    if (window.innerWidth > SIDE_PANEL_NARROW_MAX) return;
     if (!settingsPanel.contains(e.target) && !settingsBtn.contains(e.target)) {
       settingsPanel.classList.add("hidden");
-      updateScrim();
+      updateSidePanels();
     }
   }
 });
@@ -192,6 +235,37 @@ async function loadSettings() {
       calendarReminder === "day_before" || calendarReminder === "both";
     document.getElementById("setting-cal-reminder-release-day").checked =
       calendarReminder === "release_day" || calendarReminder === "both";
+    document.getElementById("setting-llm-base-url").value =
+      settings.llm_base_url || LLM_BASE_URL_DEFAULT;
+    document.getElementById("setting-llm-model").value = settings.llm_model || "";
+    // Never prefill the saved API key; blank means "keep the saved key".
+    const llmKeyEl = document.getElementById("setting-llm-api-key");
+    llmKeyEl.value = "";
+    llmKeyEl.placeholder = settings.llm_api_key_set === "1"
+      ? "Saved — leave blank to keep"
+      : "Not needed for local servers";
+    document.getElementById("setting-llm-timeout").value =
+      normalizeLlmTimeout(settings.llm_timeout);
+    document.getElementById("setting-llm-note-backfill").checked =
+      settings.llm_note_backfill === "1";
+    document.getElementById("setting-web-search-backend").value =
+      normalizeWebSearchBackend(settings.web_search_backend);
+    document.getElementById("setting-searxng-url").value =
+      settings.searxng_url || SEARXNG_URL_DEFAULT;
+    document.getElementById("setting-webhook-url").value = settings.webhook_url || "";
+    // Never prefill the secret: the field stays blank, saveSettings sends it
+    // only when the user actually types something.
+    const webhookSecretEl = document.getElementById("setting-webhook-secret");
+    webhookSecretEl.value = "";
+    webhookSecretEl.placeholder = settings.webhook_secret_set === "1"
+      ? "Saved — leave blank to keep"
+      : "Sent as X-Webhook-Secret header";
+    document.getElementById("setting-webhook-on-scan").checked =
+      settings.webhook_on_scan === "1";
+    document.getElementById("setting-webhook-release-day").checked =
+      settings.webhook_release_day === "1";
+    document.getElementById("setting-llm-dedup-suggestions").checked =
+      settings.llm_dedup_suggestions === "1";
   } catch {
     // On error, default to the same initial state as a fresh install
     document.getElementById("source-musicbrainz").checked = true;
@@ -206,10 +280,26 @@ async function loadSettings() {
     document.getElementById("setting-port").value = PORT_DEFAULT;
     document.getElementById("setting-cal-reminder-day-before").checked = false;
     document.getElementById("setting-cal-reminder-release-day").checked = false;
+    document.getElementById("setting-llm-base-url").value = LLM_BASE_URL_DEFAULT;
+    document.getElementById("setting-llm-model").value = "";
+    document.getElementById("setting-llm-api-key").value = "";
+    document.getElementById("setting-llm-api-key").placeholder = "Not needed for local servers";
+    document.getElementById("setting-llm-timeout").value = LLM_TIMEOUT_DEFAULT;
+    document.getElementById("setting-llm-note-backfill").checked = false;
+    document.getElementById("setting-web-search-backend").value = WEB_SEARCH_BACKEND_DEFAULT;
+    document.getElementById("setting-searxng-url").value = SEARXNG_URL_DEFAULT;
+    document.getElementById("setting-webhook-url").value = "";
+    document.getElementById("setting-webhook-secret").value = "";
+    document.getElementById("setting-webhook-secret").placeholder = "Sent as X-Webhook-Secret header";
+    document.getElementById("setting-webhook-on-scan").checked = false;
+    document.getElementById("setting-webhook-release-day").checked = false;
+    document.getElementById("setting-llm-dedup-suggestions").checked = false;
   }
   await loadThemeSettings(loadedSettings || undefined);
   loadDedupRules();
   loadExplicitMap();
+  loadAiDedupSuggestions();
+  if (typeof loadAssistantStatus === "function") loadAssistantStatus();
 }
 
 // --- Title ignore rules (dedup) ---
@@ -236,7 +326,7 @@ function renderDedupList() {
   listEl.innerHTML = html`${_dedupRules.map((rule, i) => html`
     <div class="dedup-card">
       <span class="dedup-text" title="${rule}"><span class="dedup-quote">“</span>${rule}<span class="dedup-quote">”</span></span>
-      <button class="dedup-remove"${raw(dataAttrs({ action: "remove-dedup-rule", index: i }))} aria-label="Remove ignore rule ${rule}" title="Remove">✕</button>
+      <button class="dedup-remove"${raw(dataAttrs({ action: "remove-dedup-rule", index: i }))} aria-label="Remove ignore rule ${rule}" title="Remove">${uiIcon("remove")}</button>
     </div>
   `)}`;
 }
@@ -313,7 +403,7 @@ function renderExplicitMap() {
   listEl.innerHTML = html`${_explicitMap.map((pair, i) => html`
     <div class="dedup-card">
       <span class="dedup-text" title="${pair[0]} → ${pair[1]}"><span class="dedup-quote">“</span>${pair[0]}<span class="dedup-quote">”</span> <span class="dedup-map-arrow">→</span> <span class="dedup-quote">“</span>${pair[1]}<span class="dedup-quote">”</span></span>
-      <button class="dedup-remove"${raw(dataAttrs({ action: "remove-explicit-map", index: i }))} aria-label="Remove mapping ${pair[0]}" title="Remove">✕</button>
+      <button class="dedup-remove"${raw(dataAttrs({ action: "remove-explicit-map", index: i }))} aria-label="Remove mapping ${pair[0]}" title="Remove">${uiIcon("remove")}</button>
     </div>
   `)}`;
 }
@@ -404,6 +494,9 @@ async function saveSettings(auto = false) {
       : reminderReleaseDay
         ? "release_day"
         : "none";
+  const llmTimeoutEl = document.getElementById("setting-llm-timeout");
+  const llmTimeout = normalizeLlmTimeout(llmTimeoutEl.value);
+  llmTimeoutEl.value = String(llmTimeout);
   const settings = {
     source_musicbrainz: document.getElementById("source-musicbrainz").checked ? "1" : "0",
     source_itunes: document.getElementById("source-itunes").checked ? "1" : "0",
@@ -415,18 +508,43 @@ async function saveSettings(auto = false) {
     dedup_date_window: String(dateWindow),
     port: String(port),
     calendar_reminder: calendarReminder,
+    llm_base_url: (document.getElementById("setting-llm-base-url").value || "").trim(),
+    llm_model: (document.getElementById("setting-llm-model").value || "").trim(),
+    llm_timeout: String(llmTimeout),
+    llm_note_backfill: document.getElementById("setting-llm-note-backfill").checked ? "1" : "0",
+    web_search_backend: normalizeWebSearchBackend(document.getElementById("setting-web-search-backend").value),
+    searxng_url: (document.getElementById("setting-searxng-url").value || "").trim(),
+    webhook_url: (document.getElementById("setting-webhook-url").value || "").trim(),
+    webhook_on_scan: document.getElementById("setting-webhook-on-scan").checked ? "1" : "0",
+    webhook_release_day: document.getElementById("setting-webhook-release-day").checked ? "1" : "0",
+    llm_dedup_suggestions: document.getElementById("setting-llm-dedup-suggestions").checked ? "1" : "0",
   };
+  const llmApiKey = (document.getElementById("setting-llm-api-key").value || "").trim();
+  if (llmApiKey) settings.llm_api_key = llmApiKey;
+  const webhookSecretEl = document.getElementById("setting-webhook-secret");
+  const webhookSecret = (webhookSecretEl.value || "").trim();
+  if (webhookSecret) settings.webhook_secret = webhookSecret;
 
   try {
     await apiRaw("/api/settings", { method: "POST", json: settings });
+    const llmKeySaved = document.getElementById("setting-llm-api-key");
+    if (llmKeySaved && llmKeySaved.value.trim()) {
+      llmKeySaved.value = "";
+      llmKeySaved.placeholder = "Saved — leave blank to keep";
+    }
+    if (webhookSecretEl && webhookSecretEl.value.trim()) {
+      webhookSecretEl.value = "";
+      webhookSecretEl.placeholder = "Saved — leave blank to keep";
+    }
     settingsStatus.textContent = auto ? "Saved ✓" : "Saved";
     settingsStatus.className = "settings-status success";
     clearTimeout(saveSettings._t);
     saveSettings._t = setTimeout(() => { settingsStatus.textContent = ""; settingsStatus.className = "settings-status"; }, 2000);
-    // Source toggles affect the Artists tab immediately — refresh icons/pills
+    // Source toggles affect the Artists tab immediately - refresh icons/pills
     await refreshEnabledSources();
     if (typeof loadArtists === "function") loadArtists();
     if (_lastSearchResults.length && typeof renderSearchPage === "function") renderSearchPage();
+    if (typeof loadAssistantStatus === "function") loadAssistantStatus();
   } catch (err) {
     settingsStatus.textContent = "Error saving";
     settingsStatus.className = "settings-status error";
@@ -453,4 +571,155 @@ async function runDedup() {
     status.textContent = "Error";
     status.className = "settings-status error";
   }
+}
+
+// --- Webhook test ---
+async function testWebhook() {
+  const status = document.getElementById("webhook-test-status");
+  status.textContent = "Sending...";
+  status.className = "settings-status";
+  try {
+    const resp = await apiRaw("/api/webhook/test", { method: "POST", allowError: true });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok) {
+      const http = data && data.http_status ? data.http_status : resp.status;
+      status.textContent = `Delivered (HTTP ${http}) ✓`;
+      status.className = "settings-status success";
+    } else {
+      status.textContent = (data && data.message) || `Failed (HTTP ${resp.status})`;
+      status.className = "settings-status error";
+    }
+  } catch {
+    status.textContent = "Network error";
+    status.className = "settings-status error";
+  }
+  clearTimeout(testWebhook._t);
+  testWebhook._t = setTimeout(() => {
+    status.textContent = "";
+    status.className = "settings-status";
+  }, 5000);
+}
+
+// --- AI dedup suggestions ---
+let _aiDedupPollTimer = null;
+
+function setAiDedupStatus(text, kind) {
+  const status = document.getElementById("ai-dedup-status");
+  if (!status) return;
+  status.textContent = text;
+  status.className = kind ? `settings-status ${kind}` : "settings-status";
+}
+
+function startAiDedupPoll() {
+  if (_aiDedupPollTimer) return;
+  _aiDedupPollTimer = setInterval(() => {
+    if (document.hidden) return;
+    loadAiDedupSuggestions();
+  }, 3000);
+}
+
+function stopAiDedupPoll() {
+  if (_aiDedupPollTimer) {
+    clearInterval(_aiDedupPollTimer);
+    _aiDedupPollTimer = null;
+  }
+}
+
+async function loadAiDedupSuggestions() {
+  const list = document.getElementById("ai-dedup-list");
+  if (!list) return;
+  let data;
+  try {
+    data = await api("/api/dedup-suggestions");
+  } catch {
+    return;
+  }
+  renderAiDedupList(data);
+  const btn = document.getElementById("ai-dedup-btn");
+  if (btn) btn.disabled = !!data.running;
+  if (data.running) {
+    setAiDedupStatus("Running...", "");
+    startAiDedupPoll();
+    return;
+  }
+  stopAiDedupPoll();
+  const summary = data.summary;
+  if (summary && summary.error) {
+    setAiDedupStatus(`Error: ${summary.error}`, "error");
+  } else if (summary) {
+    setAiDedupStatus(
+      `Last run: ${summary.suggestions_created} new suggestion(s) from ${summary.candidates} candidate pair(s)`,
+      "success"
+    );
+  }
+}
+
+async function runAiDedup() {
+  const btn = document.getElementById("ai-dedup-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api("/api/dedup-suggestions/run", { method: "POST" });
+    if (data.status === "error") {
+      setAiDedupStatus(data.message || "Could not start.", "error");
+      if (btn) btn.disabled = false;
+      return;
+    }
+    await loadAiDedupSuggestions();
+  } catch {
+    setAiDedupStatus("Network error", "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderAiDedupList(data) {
+  const list = document.getElementById("ai-dedup-list");
+  if (!list) return;
+  const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+  if (!suggestions.length) {
+    list.innerHTML = '<p class="dedup-empty">No suggestions yet — run AI Dedup to compare likely duplicates.</p>';
+    return;
+  }
+  list.innerHTML = html`${suggestions.map(renderAiDedupCard)}`;
+}
+
+function renderAiDedupCard(s) {
+  const pct = Math.round((Number(s.confidence) || 0) * 100);
+  const labels = { pending: "Pending", confirmed: "Hidden", dismissed: "Dismissed", stale: "Stale" };
+  const statusClass = `suggestion-status suggestion-status-${s.status}`;
+  const statusLabel = labels[s.status] || s.status;
+  const actions = s.status === "pending"
+    ? html`<button class="check-btn suggestion-btn"${raw(dataAttrs({ action: "confirm-dedup-suggestion", id: s.id }))}>${uiIcon("human-approval", "ui-icon-gap")}Confirm hide</button><button class="link-btn suggestion-btn"${raw(dataAttrs({ action: "dismiss-dedup-suggestion", id: s.id }))}>${uiIcon("user-non-approval", "ui-icon-gap")}Dismiss</button>`
+    : raw("");
+  return html`
+    <div class="dedup-card suggestion-card">
+      <div class="suggestion-main">
+        <span class="suggestion-titles" title="${s.hide_title} → ${s.keeper_title}"><span class="suggestion-title suggestion-hide">${raw(sourceIcon(s.hide_source, 14))}<span class="dedup-quote">“</span>${s.hide_title}<span class="dedup-quote">”</span></span><span class="dedup-map-arrow">→</span><span class="suggestion-title suggestion-keeper">${raw(sourceIcon(s.keeper_source, 14))}<span class="dedup-quote">“</span>${s.keeper_title}<span class="dedup-quote">”</span></span></span>
+        <span class="suggestion-meta">${s.artist_name} · ${pct}% · ${s.reason}</span>
+      </div>
+      <span class="${statusClass}">${statusLabel}</span>
+      ${actions}
+    </div>`;
+}
+
+async function confirmDedupSuggestion(id) {
+  await decideDedupSuggestion(id, "confirm", "Duplicate hidden.");
+}
+
+async function dismissDedupSuggestion(id) {
+  await decideDedupSuggestion(id, "dismiss", "Suggestion dismissed.");
+}
+
+async function decideDedupSuggestion(id, action, doneText) {
+  try {
+    const data = await api(`/api/dedup-suggestions/${id}/${action}`, { method: "POST" });
+    if (data.status === "error") {
+      showToast(data.message || "Could not update suggestion.", null);
+    } else {
+      showToast(doneText, action === "confirm" ? "View feed" : null, action === "confirm" ? () => applyFeedFilterChange() : null);
+      loadReleases();
+    }
+  } catch {
+    showToast("Network error", null);
+  }
+  await loadAiDedupSuggestions();
 }

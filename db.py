@@ -12,9 +12,11 @@ from pathlib import Path
 DB_PATH = str(Path(__file__).resolve().parent / "music-release-tracker.db")
 
 # Bump when the artist export gains a field so importers can adapt.
-ARTISTS_EXPORT_VERSION = 5
+ARTISTS_EXPORT_VERSION = 6
 # Number of automatic artist JSON snapshots kept in BACKUP/.
 ARTIST_BACKUP_KEEP = 30
+# Bump to discard notes produced by an older automatic backfill policy.
+ARTIST_NOTE_POLICY_VERSION = 2
 
 _conn: sqlite3.Connection | None = None
 
@@ -119,6 +121,8 @@ def init_db():
             mbid TEXT,
             name TEXT NOT NULL,
             disambiguation TEXT DEFAULT '',
+            note_source TEXT DEFAULT '',
+            note_checked_at TEXT DEFAULT '',
             itunes_artist_id INTEGER,
             added_at TEXT NOT NULL
         );
@@ -151,6 +155,22 @@ def init_db():
             value TEXT NOT NULL,
             fetched_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS dedup_suggestions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            artist_id INTEGER NOT NULL,
+            hide_release INTEGER NOT NULL,
+            keeper_release INTEGER NOT NULL,
+            confidence REAL DEFAULT 0,
+            reason TEXT DEFAULT '',
+            status TEXT DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            UNIQUE(artist_id, hide_release, keeper_release),
+            FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE,
+            FOREIGN KEY (hide_release) REFERENCES releases(id) ON DELETE CASCADE,
+            FOREIGN KEY (keeper_release) REFERENCES releases(id) ON DELETE CASCADE
+        );
     """)
 
     migrations = [
@@ -172,6 +192,8 @@ def init_db():
         "ALTER TABLE artists ADD COLUMN favorite INTEGER DEFAULT 0",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_id TEXT",
         "ALTER TABLE releases ADD COLUMN bandcamp_item_type TEXT",
+        "ALTER TABLE artists ADD COLUMN note_source TEXT DEFAULT ''",
+        "ALTER TABLE artists ADD COLUMN note_checked_at TEXT DEFAULT ''",
     ]
     for sql in migrations:
         try:
@@ -179,6 +201,42 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass  # Column already exists
+
+    # Existing notes pre-date note provenance. Treat every non-empty note as
+    # user-owned so automatic backfill can never overwrite or clear it.
+    try:
+        conn.execute(
+            "UPDATE artists SET note_source = 'manual' "
+            "WHERE COALESCE(note_source, '') = '' "
+            "AND TRIM(COALESCE(disambiguation, '')) != ''"
+        )
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+    # One-time cleanup of notes from the first automatic backfill pass, whose
+    # SoundCloud/iTunes text was mostly promo or a bare genre. Manual edits are
+    # untouched; those rows become eligible again under the new policy.
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'artist_note_policy_version'"
+        ).fetchone()
+        current_policy = row["value"] if row else None
+        if current_policy != str(ARTIST_NOTE_POLICY_VERSION):
+            conn.execute(
+                "UPDATE artists SET disambiguation = '', note_source = '', "
+                "note_checked_at = '' "
+                "WHERE note_source IN ('bandcamp', 'soundcloud', 'itunes', 'llm') "
+                "AND COALESCE(note_checked_at, '') != ''"
+            )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('artist_note_policy_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(ARTIST_NOTE_POLICY_VERSION),),
+            )
+            conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
     # Migration: add release_day_notified column for existing databases
     try:
@@ -220,6 +278,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_artists_itunes ON artists(itunes_artist_id)",
         "CREATE INDEX IF NOT EXISTS idx_artists_sc ON artists(soundcloud_permalink)",
         "CREATE INDEX IF NOT EXISTS idx_artists_bc ON artists(bandcamp_url)",
+        "CREATE INDEX IF NOT EXISTS idx_dedup_suggestions_artist ON dedup_suggestions(artist_id, status)",
     ]
     for sql in indexes:
         try:
@@ -312,6 +371,7 @@ def _artists_export_payload(artists: list[dict]) -> dict:
                 "mbid": a.get("mbid", "") or "",
                 "name": a.get("name", ""),
                 "disambiguation": a.get("disambiguation", "") or "",
+                "note_source": a.get("note_source", "") or "",
                 "itunes_artist_id": a.get("itunes_artist_id"),
                 "soundcloud_permalink": a.get("soundcloud_permalink"),
                 "bandcamp_url": a.get("bandcamp_url"),
@@ -413,14 +473,19 @@ def add_artist(
     bandcamp_band_id: str | None = None,
     archived: bool = False,
     favorite: bool = False,
+    note_source: str = "",
 ) -> dict:
     conn = get_db()
+    note_source = (note_source or "").strip().lower()
+    if not note_source and (disambiguation or "").strip():
+        note_source = "manual"
     cursor = conn.execute(
-        "INSERT INTO artists (mbid, name, disambiguation, itunes_artist_id, "
-        "soundcloud_permalink, bandcamp_url, bandcamp_band_id, archived, favorite, added_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO artists (mbid, name, disambiguation, note_source, note_checked_at, "
+        "itunes_artist_id, soundcloud_permalink, bandcamp_url, bandcamp_band_id, "
+        "archived, favorite, added_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            mbid, name, disambiguation, itunes_artist_id,
+            mbid, name, disambiguation, note_source, "", itunes_artist_id,
             soundcloud_permalink, bandcamp_url, bandcamp_band_id,
             1 if archived else 0, 1 if favorite else 0, _now_iso(),
         ),
@@ -676,15 +741,63 @@ def set_artist_bandcamp_band_id(artist_id: int, bandcamp_band_id: str) -> None:
 
 
 def update_artist_disambiguation(artist_id: int, disambiguation: str) -> dict | None:
-    """Set a tracked artist's disambiguation note (free text, may be empty)."""
+    """Set a tracked artist's note from the UI.
+
+    Marked ``manual`` even when cleared: an intentional blank must stay blank
+    and never be refilled by the automatic note backfill.
+    """
     conn = get_db()
     conn.execute(
-        "UPDATE artists SET disambiguation = ? WHERE id = ?",
+        "UPDATE artists SET disambiguation = ?, note_source = 'manual' WHERE id = ?",
         ((disambiguation or "").strip()[:200], artist_id),
     )
     _maybe_commit()
     row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
     return dict(row) if row else None
+
+
+def get_artists_missing_note() -> list[dict]:
+    """Artists whose note is blank and has never been set or auto-filled."""
+    return [
+        a for a in get_all_artists()
+        if not (a.get("disambiguation") or "").strip()
+        and not (a.get("note_source") or "").strip()
+    ]
+
+
+def set_artist_auto_note(artist_id: int, disambiguation: str, source: str) -> dict | None:
+    """Fill a blank, untouched note from an automatic provider.
+
+    Guarded in SQL so a concurrent manual edit (or any existing note) always
+    wins. Returns the updated artist, or None when the row is not eligible.
+    """
+    note = (disambiguation or "").strip()[:200]
+    source = (source or "").strip().lower()
+    if not note or not source or source == "manual":
+        return None
+    conn = get_db()
+    cursor = conn.execute(
+        "UPDATE artists SET disambiguation = ?, note_source = ?, note_checked_at = ? "
+        "WHERE id = ? "
+        "AND TRIM(COALESCE(disambiguation, '')) = '' "
+        "AND COALESCE(note_source, '') = ''",
+        (note, source, _now_iso(), artist_id),
+    )
+    _maybe_commit()
+    if cursor.rowcount == 0:
+        return None
+    row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def mark_artist_note_checked(artist_id: int) -> None:
+    """Record that a note backfill attempt ran for this artist."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE artists SET note_checked_at = ? WHERE id = ?",
+        (_now_iso(), artist_id),
+    )
+    _maybe_commit()
 
 
 def set_artist_archived(artist_id: int, archived: bool) -> dict | None:
@@ -889,6 +1002,8 @@ def _release_filters(
     source: str = "",
     unseen_bucket: str = "",
     favorites_only: bool = False,
+    date_from: str = "",
+    date_to: str = "",
 ) -> tuple[str, list]:
     """Build the shared WHERE clause + params for release queries.
 
@@ -941,9 +1056,29 @@ def _release_filters(
     elif when == "month":
         where.append("substr(r.release_date, 1, 7) = ?")
         params.append(today[:7])
+    # Inclusive date range for the feed/assistant. Release dates may be
+    # partial (YYYY or YYYY-MM), so normalise them to YYYY-MM-DD for comparison.
+    start = (date_from or "").strip()
+    end = (date_to or "").strip()
+    if start:
+        where.append(f"r.release_date != '' AND {_RELEASE_DATE_SORT} >= ?")
+        params.append(start)
+    if end:
+        where.append(f"r.release_date != '' AND {_RELEASE_DATE_SORT} <= ?")
+        params.append(end)
 
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     return clause, params
+
+
+# Normalised release date used for chronological ordering and date-range
+# filtering. Partial dates sort at the start of their period.
+_RELEASE_DATE_SORT = (
+    "CASE length(r.release_date)"
+    " WHEN 4 THEN r.release_date || '-01-01'"
+    " WHEN 7 THEN r.release_date || '-01'"
+    " ELSE COALESCE(r.release_date, '') END"
+)
 
 
 # Feed ordering. The default "date" ordering is a timeline: upcoming releases
@@ -1050,6 +1185,9 @@ def get_releases(
     source: str = "",
     unseen_bucket: str = "",
     favorites_only: bool = False,
+    date_from: str = "",
+    date_to: str = "",
+    offset: int = 0,
 ) -> list[dict]:
     """Fetch releases for the feed.
 
@@ -1071,6 +1209,8 @@ def get_releases(
         source=source,
         unseen_bucket=unseen_bucket,
         favorites_only=favorites_only,
+        date_from=date_from,
+        date_to=date_to,
     )
 
     query = (
@@ -1088,12 +1228,20 @@ def get_releases(
     )
 
     today = date.today().isoformat()
-    if sort not in ("date", "recent", "artist"):
+    if sort not in ("date", "recent", "artist", "oldest", "newest"):
         sort = "date"
     if cursor and cursor[0] not in ("date", "recent", "artist"):
         cursor = _legacy_cursor(cursor, today)
 
-    if sort == "recent":
+    if sort == "newest":
+        # Undated rows go last so the top results are real releases.
+        query += (
+            " ORDER BY CASE WHEN COALESCE(r.release_date, '') = '' THEN 1 ELSE 0 END ASC, "
+            + _RELEASE_DATE_SORT + " DESC, r.id DESC"
+        )
+    elif sort == "oldest":
+        query += " ORDER BY " + _RELEASE_DATE_SORT + " ASC, r.id ASC"
+    elif sort == "recent":
         if cursor and len(cursor) >= 3 and cursor[0] == "recent":
             c_time, c_id = cursor[1], int(cursor[2])
             query += (
@@ -1140,6 +1288,9 @@ def get_releases(
     if limit is not None:
         query += " LIMIT ?"
         params.append(int(limit))
+        if offset:
+            query += " OFFSET ?"
+            params.append(int(offset))
 
     rows = conn.execute(query, params).fetchall()
     results = [dict(r) for r in rows]
@@ -1188,6 +1339,8 @@ def count_releases(
     source: str = "",
     unseen_bucket: str = "",
     favorites_only: bool = False,
+    date_from: str = "",
+    date_to: str = "",
 ) -> int:
     """Total releases matching the same filters get_releases() uses."""
     conn = get_db()
@@ -1203,12 +1356,115 @@ def count_releases(
         source=source,
         unseen_bucket=unseen_bucket,
         favorites_only=favorites_only,
+        date_from=date_from,
+        date_to=date_to,
     )
     row = conn.execute(
         "SELECT COUNT(*) AS c FROM releases r JOIN artists a ON r.artist_id = a.id" + clause,
         params,
     ).fetchone()
     return row["c"] if row else 0
+
+
+def release_aggregates(
+    artist_id: int | None = None,
+    release_type: list[str] | None = None,
+    include_hidden: bool = False,
+    q: str = "",
+    source: str = "",
+    date_from: str = "",
+    date_to: str = "",
+) -> dict:
+    """Aggregate matching releases in SQL for the assistant summary tool.
+
+    Uses the same filters as get_releases()/count_releases() so totals agree
+    with the feed, without loading every row into Python.
+    """
+    conn = get_db()
+    clause, params = _release_filters(
+        artist_id=artist_id,
+        release_type=release_type,
+        include_hidden=include_hidden,
+        q=q,
+        source=source,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    base = " FROM releases r JOIN artists a ON r.artist_id = a.id" + clause
+
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN TRIM(COALESCE(r.release_date, '')) != '' THEN 1 ELSE 0 END) AS dated"
+        + base,
+        params,
+    ).fetchone()
+    total = int(row["total"] or 0) if row else 0
+    dated = int(row["dated"] or 0) if row else 0
+
+    non_empty = "TRIM(COALESCE(r.release_date, '')) != ''"
+    non_empty_clause = clause + (" AND " + non_empty if clause else " WHERE " + non_empty)
+    first_row = conn.execute(
+        f"SELECT r.release_date FROM releases r JOIN artists a ON r.artist_id = a.id"
+        f"{non_empty_clause} ORDER BY {_RELEASE_DATE_SORT} ASC, r.id ASC LIMIT 1",
+        params,
+    ).fetchone()
+    last_row = conn.execute(
+        f"SELECT r.release_date FROM releases r JOIN artists a ON r.artist_id = a.id"
+        f"{non_empty_clause} ORDER BY {_RELEASE_DATE_SORT} DESC, r.id DESC LIMIT 1",
+        params,
+    ).fetchone()
+
+    def _group(key_expr: str, key_name: str, extra_where: str = "") -> list[dict]:
+        sql_clause = clause + (
+            " AND " + extra_where if clause and extra_where
+            else (" WHERE " + extra_where if extra_where else "")
+        )
+        rows = conn.execute(
+            f"SELECT {key_expr} AS k, COUNT(*) AS c "
+            f"FROM releases r JOIN artists a ON r.artist_id = a.id"
+            f"{sql_clause} GROUP BY k",
+            params,
+        ).fetchall()
+        items = [
+            {key_name: r["k"], "count": int(r["c"] or 0)} for r in rows
+        ]
+        items.sort(
+            key=lambda item: (
+                -item["count"],
+                str(item[key_name] or "").casefold(),
+            )
+        )
+        return items
+
+    by_month_rows = conn.execute(
+        "SELECT CASE WHEN length(TRIM(r.release_date)) >= 7 "
+        "THEN substr(TRIM(r.release_date), 1, 7) "
+        "ELSE substr(TRIM(r.release_date), 1, 4) END AS month, COUNT(*) AS c "
+        "FROM releases r JOIN artists a ON r.artist_id = a.id"
+        f"{non_empty_clause} GROUP BY month ORDER BY month ASC",
+        params,
+    ).fetchall()
+
+    return {
+        "total": total,
+        "dated": dated,
+        "undated": total - dated,
+        "first_date": (first_row["release_date"] or "") if first_row else "",
+        "last_date": (last_row["release_date"] or "") if last_row else "",
+        "by_type": _group(
+            "COALESCE(NULLIF(TRIM(r.release_type), ''), 'Other')", "release_type"
+        ),
+        "by_source": _group(
+            "COALESCE(NULLIF(TRIM(r.source), ''), 'musicbrainz')", "source"
+        ),
+        "by_artist": _group(
+            "COALESCE(a.name, '')", "artist"
+        ),
+        "by_month": [
+            {"month": r["month"], "count": int(r["c"] or 0)}
+            for r in by_month_rows
+        ],
+    }
 
 
 def unseen_bucket_counts(
@@ -1313,6 +1569,7 @@ def mark_release_seen(release_id: int):
 HIDE_REASON_MANUAL = "manual"
 HIDE_REASON_DEDUP_TITLE = "dedup_title"
 HIDE_REASON_DEDUP_TRACK = "dedup_track"
+HIDE_REASON_DEDUP_AI = "dedup_ai"
 
 
 def set_release_visible(release_id: int, visible: bool):
@@ -2116,3 +2373,134 @@ def _invalidate_settings_cache():
 def set_setting(key: str, value: str):
     """Save a setting (stored in meta with 'setting_' prefix)."""
     set_meta(f"setting_{key}", value)
+
+
+# --- AI duplicate suggestions (dedup_ai) ---
+
+DEDUP_SUGGESTION_PENDING = "pending"
+DEDUP_SUGGESTION_CONFIRMED = "confirmed"
+DEDUP_SUGGESTION_DISMISSED = "dismissed"
+DEDUP_SUGGESTION_STALE = "stale"
+
+
+def get_visible_releases_for_ai_dedup() -> list[dict]:
+    """Visible releases of non-archived artists, ordered for candidate pairs."""
+    conn = get_db()
+    rows = conn.execute(
+        """SELECT r.id, r.artist_id, a.name AS artist_name, r.title,
+                  r.release_type, r.release_date, r.source, r.dedup_ignored,
+                  r.mb_url, r.mbid
+           FROM releases r
+           JOIN artists a ON a.id = r.artist_id
+           WHERE r.is_visible = 1 AND COALESCE(a.archived, 0) = 0
+           ORDER BY r.artist_id, r.first_seen_at, r.id"""
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_dedup_suggestion_pair_keys(artist_id: int) -> set[frozenset]:
+    """Pair keys that already have a suggestion (any status) for this artist,
+    so re-runs skip them regardless of hide/keeper direction."""
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT hide_release, keeper_release FROM dedup_suggestions "
+        "WHERE artist_id = ?",
+        (artist_id,),
+    ).fetchall()
+    return {frozenset((r["hide_release"], r["keeper_release"])) for r in rows}
+
+
+def create_dedup_suggestion(artist_id: int, hide_release: int, keeper_release: int,
+                            confidence: float, reason: str) -> int | None:
+    """Insert a pending suggestion. Returns the row id, or None when this pair
+    already has a suggestion (any status) for this artist."""
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "INSERT INTO dedup_suggestions "
+            "(artist_id, hide_release, keeper_release, confidence, reason, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (artist_id, hide_release, keeper_release, confidence, reason,
+             DEDUP_SUGGESTION_PENDING, _now_iso()),
+        )
+    except sqlite3.IntegrityError:
+        return None
+    _maybe_commit()
+    return cur.lastrowid
+
+
+def get_dedup_suggestions(status: str | None = None) -> list[dict]:
+    """Suggestions with both release rows and the artist name embedded."""
+    conn = get_db()
+    sql = (
+        "SELECT s.id, s.artist_id, s.hide_release, s.keeper_release, s.confidence, "
+        "s.reason, s.status, s.created_at, s.decided_at, a.name AS artist_name, "
+        "hr.title AS hide_title, hr.release_type AS hide_type, "
+        "hr.release_date AS hide_date, hr.source AS hide_source, "
+        "kr.title AS keeper_title, kr.release_type AS keeper_type, "
+        "kr.release_date AS keeper_date, kr.source AS keeper_source "
+        "FROM dedup_suggestions s "
+        "JOIN artists a ON a.id = s.artist_id "
+        "JOIN releases hr ON hr.id = s.hide_release "
+        "JOIN releases kr ON kr.id = s.keeper_release "
+    )
+    params: tuple = ()
+    if status:
+        sql += "WHERE s.status = ? "
+        params = (status,)
+    sql += "ORDER BY s.created_at DESC, s.id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_dedup_suggestion(suggestion_id: int) -> dict | None:
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM dedup_suggestions WHERE id = ?", (suggestion_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def set_dedup_suggestion_status(suggestion_id: int, status: str):
+    conn = get_db()
+    conn.execute(
+        "UPDATE dedup_suggestions SET status = ?, decided_at = ? WHERE id = ?",
+        (status, _now_iso(), suggestion_id),
+    )
+    _maybe_commit()
+
+
+def update_dedup_suggestion_direction(
+    suggestion_id: int, hide_release: int, keeper_release: int
+) -> bool:
+    """Rewrite a suggestion's hide/keeper direction before it is confirmed.
+
+    Returns False when the reversed pair already has another suggestion row
+    (the UNIQUE constraint would be violated); callers can still hide the
+    recomputed direction, leaving the old row untouched.
+    """
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE dedup_suggestions SET hide_release = ?, keeper_release = ? "
+            "WHERE id = ?",
+            (hide_release, keeper_release, suggestion_id),
+        )
+    except sqlite3.IntegrityError:
+        return False
+    _maybe_commit()
+    return True
+
+
+def count_dedup_suggestions(status: str | None = None) -> int:
+    conn = get_db()
+    if status:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM dedup_suggestions WHERE status = ?",
+            (status,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM dedup_suggestions"
+        ).fetchone()
+    return int(row["cnt"])

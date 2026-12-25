@@ -18,7 +18,7 @@ let lastSummary = [];
 // Header indicator visible from any tab while a check is running or paused.
 function _updateGlobalScanIndicator(text) {
   if (!globalScanIndicator) return;
-  if (!scanRunning) {
+  if (!scanRunning && !backgroundScanActive) {
     globalScanIndicator.classList.add("hidden");
     return;
   }
@@ -112,7 +112,7 @@ function renderCheckHistory() {
           <div class="check-history-title">Last scan</div>
           <div class="check-history-meta">No completed scan yet</div>
         </div>
-        <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results">✕</button>
+        <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
       </div>
     `;
     _updateCheckHistoryBadge();
@@ -139,7 +139,7 @@ function renderCheckHistory() {
         <div class="check-history-title">Last scan</div>
         <div class="check-history-meta">${esc(meta)}</div>
       </div>
-      <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results">✕</button>
+      <button type="button" class="popup-close-btn" data-action="close-check-history" aria-label="Close last scan results"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
     </div>
     <div class="check-history-status">${esc(total)} new release(s)${failed.length ? ` · ${failed.length} failed` : ""}</div>
     ${results}
@@ -188,6 +188,12 @@ let scanStartTime = 0;
 let scanArtistFilter = "";
 let scanArtistName = "";
 let lastFailed = [];
+// A release check started from the assistant chat runs server-side without an
+// SSE stream on this page; the background watch mirrors its progress into the
+// same UI (header indicator, popup, button) a Check Now scan gets.
+let backgroundScanActive = false;
+let backgroundScanStatus = null;
+let backgroundCheckAnnounced = false;
 
 function retryFailed() {
   if (!lastFailed.length || scanRunning) return;
@@ -198,10 +204,10 @@ function retryFailed() {
 document.getElementById("markallasseen").addEventListener("click", markAllReleasesSeen);
 checkBtn.addEventListener("click", toggleCheckPopup);
 
-// Click outside to close — only when idle (not scanning)
+// Click outside to close — only when idle (not scanning, not background-checking)
 document.addEventListener("click", e => {
   const visible = !checkPopup.classList.contains("hidden");
-  if (visible && !scanRunning) {
+  if (visible && !scanRunning && !backgroundScanActive) {
     if (!checkBtn.contains(e.target) && !checkPopup.contains(e.target)) {
       window.closeCheckPopup();
     }
@@ -234,8 +240,15 @@ function openCheckPopup() {
   checkPopup.style.transform = "none";
   checkPopup.classList.remove("hidden");
 
-  // Start scan if not already running (and not paused mid-scan)
-  if (!scanRunning && !scanPaused) runCheck();
+  // Start scan if not already running (and not paused mid-scan). A background
+  // check started by the assistant is mirrored from /api/check/status instead.
+  if (!scanRunning && !scanPaused) {
+    if (backgroundScanActive && backgroundScanStatus) {
+      _showBackgroundScanProgress(backgroundScanStatus);
+    } else {
+      runCheck();
+    }
+  }
 }
 
 function closeCheckPopup() {
@@ -252,7 +265,7 @@ window.togglePauseCheck = function () {
     activeSource.close();
     activeSource = null;
 
-    pauseBtn.textContent = "▶ Resume";
+    pauseBtn.textContent = "Resume";
     pauseBtn.classList.add("resuming");
     popupTitle.textContent = `Paused at artist ${currentSkip}`;
     _updateGlobalScanIndicator("Paused");
@@ -260,7 +273,7 @@ window.togglePauseCheck = function () {
     // RESUME — reconnect with skip param to continue where we left off
     scanPaused = false;
 
-    pauseBtn.textContent = "⏸ Pause";
+    pauseBtn.textContent = "Pause";
     pauseBtn.classList.remove("resuming");
     runCheck(currentSkip);
   }
@@ -303,7 +316,7 @@ function runCheck(skip = 0) {
   checkProgressBar.classList.remove("done");
 
   pauseBtn.classList.remove("hidden");
-  pauseBtn.textContent = "⏸ Pause";
+  pauseBtn.textContent = "Pause";
   pauseBtn.classList.remove("resuming");
 
   const source = new EventSource(url);
@@ -415,24 +428,17 @@ function runCheck(skip = 0) {
       }
 
       // Keep this completed run available from the dropdown beside the button.
-      lastScan = {
-        version: LAST_SCAN_VERSION,
+      recordCompletedScan({
         finishedAt: new Date().toISOString(),
         durationSeconds: elapsed,
         artistName: scanArtistName,
         summary: mergedSummary,
         failed: failedNames,
-      };
-      _saveLastScan(lastScan);
-      _updateCheckHistoryBadge();
-      if (!checkHistoryDropdown.classList.contains("hidden")) renderCheckHistory();
+      });
 
       // Reset state for next scan
       partialSummary = [];
       currentSkip = 0;
-
-      updateUnseenBadge();
-      loadReleases();
     }
   };
 
@@ -581,5 +587,206 @@ function viewNewResults() {
   applyFeedFilterChange();
 }
 
+// --- Shared scan completion ---
+// Used by the Check Now SSE flow and by the background-check adoption below,
+// so a finished scan always lands in the last-scan dropdown, badge and feed.
+function recordCompletedScan(scan, { notify = false } = {}) {
+  lastScan = {
+    version: LAST_SCAN_VERSION,
+    finishedAt: scan.finishedAt || new Date().toISOString(),
+    durationSeconds: Number(scan.durationSeconds) || 0,
+    artistName: scan.artistName || "",
+    summary: Array.isArray(scan.summary) ? scan.summary : [],
+    failed: Array.isArray(scan.failed) ? scan.failed : [],
+  };
+  _saveLastScan(lastScan);
+  _updateCheckHistoryBadge();
+  if (checkHistoryDropdown && !checkHistoryDropdown.classList.contains("hidden")) {
+    renderCheckHistory();
+  }
+  updateUnseenBadge();
+  loadReleases();
+  if (notify) {
+    playChime();
+    _notifyScanDone(_lastScanTotal(), lastScan.failed.length);
+  }
+}
+
+// --- Background checks started from the assistant chat ---
+// A check triggered via the assistant keeps running server-side after the chat
+// turn ends, and this page never sees its SSE stream. Poll the server for the
+// run and mirror its live progress into the regular UI (header indicator,
+// check popup, button), then adopt its results when it finishes so they show
+// up in the last-scan dropdown, badge and feed like a Check Now scan. The
+// adopted run is remembered in localStorage so a reload does not adopt it (or
+// chime) twice.
+const ADOPTED_RUN_KEY = "mrt_adopted_scan_run";
+const BACKGROUND_CHECK_POLL_MS = 3000;
+const BACKGROUND_CHECK_MAX_POLLS = 600; // ~30 minutes of polling
+let backgroundCheckTimer = null;
+let backgroundCheckPolls = 0;
+let backgroundCheckToasted = false;
+
+function _adoptedRunMarker(runId, finishedAt) {
+  return `${runId}|${finishedAt}`;
+}
+
+// Progress mirror for a running assistant check: same visuals the Check Now
+// SSE flow produces, driven by /api/check/status instead of the event stream.
+function _showBackgroundScanProgress(status) {
+  backgroundScanActive = true;
+  backgroundScanStatus = status;
+  const total = Number(status.total) || 0;
+  const completed = Number(status.completed) || 0;
+  const pct = total > 0 ? Math.round((100 * completed) / total) : 0;
+  const parsed = parseProgressMessage(status.message);
+  _updateGlobalScanIndicator(total > 0 ? `Checking ${pct}%` : "Checking…");
+  checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking…`;
+  if (checkPopup.classList.contains("hidden")) return;
+  pauseBtn.classList.add("hidden"); // background runs cannot be paused
+  popupTitle.textContent = total > 0 ? `Checking… ${pct}%` : "Checking…";
+  checkProgressBar.style.width = pct + "%";
+  checkProgressBar.classList.remove("done");
+  if (checkProgressDetail) {
+    checkProgressDetail.textContent = parsed.counter;
+    checkProgressDetail.title = parsed.counter;
+  }
+  checkProgressText.textContent = parsed.detail || status.message || "";
+  checkProgressText.title = parsed.detail || status.message || "";
+  checkProgressText.className = "check-progress-text";
+}
+
+// Called once the run stops: restore button/indicator and, if the popup is
+// open, show its finished (or failed) state like the SSE done handler does.
+function _endBackgroundScanUi(status) {
+  backgroundScanActive = false;
+  backgroundScanStatus = null;
+  _updateGlobalScanIndicator();
+  _updateCheckBtn();
+  if (checkPopup.classList.contains("hidden")) return;
+  pauseBtn.classList.add("hidden");
+  const summary = Array.isArray(status && status.summary) ? status.summary : [];
+  const failed = Array.isArray(status && status.failed) ? status.failed : [];
+  const totalNew = summary.reduce(
+    (sum, s) => sum + (Array.isArray(s.new_releases) ? s.new_releases.length : 0),
+    0
+  );
+  checkProgressBar.style.width = "100%";
+  checkProgressBar.classList.add("done");
+  const failedBody = document.getElementById("failed-body");
+  const retryBtn = document.getElementById("retry-failed-btn");
+  lastFailed = failed;
+  if (failedBody) {
+    if (failed.length > 0) {
+      failedBody.innerHTML = `Could not check: ${failed.map(n => esc(n)).join(", ")}`;
+      failedBody.classList.remove("hidden");
+    } else {
+      failedBody.innerHTML = "";
+      failedBody.classList.add("hidden");
+    }
+  }
+  if (retryBtn) retryBtn.style.display = failed.length > 0 ? "" : "none";
+  if (status && status.error) {
+    popupTitle.textContent = "Check failed";
+    checkProgressText.textContent = status.error;
+    checkProgressText.className = "check-progress-text error";
+    return;
+  }
+  popupTitle.textContent = "Done!";
+  checkProgressText.textContent =
+    `Done — ${totalNew} new release(s).` + (failed.length ? ` ${failed.length} failed.` : "");
+  checkProgressText.className = "check-progress-text" + (failed.length ? " error" : " done");
+  if (totalNew > 0) {
+    lastSummary = summary;
+    summaryBody.innerHTML = renderSummary(summary);
+    summaryBody.classList.remove("hidden");
+    if (summaryActions) summaryActions.classList.remove("hidden");
+  }
+}
+
+async function _adoptCompletedBackgroundScan(status) {
+  if (!status || status.running) return false;
+  const runId = Number(status.run_id) || 0;
+  const finishedAt = String(status.finished_at || "");
+  // Only adopt runs started by the assistant; Check Now scans adopt their own
+  // results through their SSE stream.
+  if (!runId || !finishedAt || status.source !== "assistant") return false;
+  let marker = "";
+  try { marker = localStorage.getItem(ADOPTED_RUN_KEY) || ""; } catch { marker = ""; }
+  if (marker === _adoptedRunMarker(runId, finishedAt)) return false;
+  try {
+    localStorage.setItem(ADOPTED_RUN_KEY, _adoptedRunMarker(runId, finishedAt));
+  } catch { /* storage disabled; worst case a finished run is adopted twice */ }
+  if (status.error) {
+    // The run ended with an error: nothing to adopt. The marker above keeps
+    // this toast from repeating after a reload.
+    showToast(`Assistant check failed — ${status.error}`);
+    return false;
+  }
+  const startedAt = status.started_at ? new Date(status.started_at).getTime() : 0;
+  const finishedMs = new Date(finishedAt).getTime();
+  const durationSeconds = startedAt && finishedMs > startedAt
+    ? Math.round((finishedMs - startedAt) / 1000)
+    : 0;
+  recordCompletedScan({
+    finishedAt,
+    durationSeconds,
+    artistName: status.scope === "artist" ? (status.artist_name || "") : "",
+    summary: status.summary,
+    failed: status.failed,
+  }, { notify: true });
+  if (!backgroundCheckToasted) {
+    backgroundCheckToasted = true;
+    const total = _lastScanTotal();
+    showToast(total > 0
+      ? `Assistant check finished — ${total} new release${total === 1 ? "" : "s"} found`
+      : "Assistant check finished — no new releases");
+  }
+  return true;
+}
+
+function scheduleBackgroundCheckWatch() {
+  if (backgroundCheckTimer) return; // already watching
+  backgroundCheckPolls = 0;
+  const tick = async () => {
+    backgroundCheckTimer = null;
+    let status = null;
+    try {
+      status = await api("/api/check/status");
+    } catch {
+      status = null;
+    }
+    if (!status) {
+      backgroundCheckPolls += 1;
+      if (backgroundCheckPolls >= BACKGROUND_CHECK_MAX_POLLS) return; // give up quietly
+      backgroundCheckTimer = window.setTimeout(tick, BACKGROUND_CHECK_POLL_MS);
+      return;
+    }
+    if (status.running) {
+      // Mirror assistant-started runs into the regular UI; a Check Now scan
+      // already drives its own indicator through its SSE stream.
+      if (status.source === "assistant") {
+        _showBackgroundScanProgress(status);
+        if (!backgroundCheckAnnounced) {
+          backgroundCheckAnnounced = true;
+          showToast("Checking for new releases — progress shows in the header");
+        }
+      }
+      backgroundCheckPolls += 1;
+      if (backgroundCheckPolls >= BACKGROUND_CHECK_MAX_POLLS) return; // give up quietly
+      backgroundCheckTimer = window.setTimeout(tick, BACKGROUND_CHECK_POLL_MS);
+      return;
+    }
+    if (status.source === "assistant") {
+      _endBackgroundScanUi(status);
+    }
+    await _adoptCompletedBackgroundScan(status);
+  };
+  tick();
+}
+
 _updateCheckHistoryBadge();
+// Adopt a background check started from the assistant chat, including one
+// that was already running when this page (re)loaded.
+scheduleBackgroundCheckWatch();
 

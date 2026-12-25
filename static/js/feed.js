@@ -279,6 +279,36 @@ function applyFeedFilterChange({ navigate = true } = {}) {
   }
 }
 
+// Jump from an assistant duplicate proposal (or any other surface) to the
+// Feed filtered to one artist and title. Other filters are reset so the
+// matching copies cannot be hidden by an active source/type/hidden filter.
+function jumpToFeedReleases({ artistId = "", title = "", artistName = "" } = {}) {
+  const id = String(artistId || "").trim();
+  const query = String(title || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  activeArtistFilterId = id;
+  activeFeedQuery = query;
+  activeTypeFilters = [...ALL_RELEASE_TYPES];
+  filterUnseen.checked = false;
+  const hiddenEl = document.getElementById("filter-hidden");
+  if (hiddenEl) hiddenEl.checked = false;
+  activeSourceFilter = "";
+  activeWhenFilter = "";
+  activeSort = "date";
+  if (id && artistName) {
+    filterArtistBtn.textContent = artistName;
+    filterArtistBtn.title = artistName;
+  }
+  filterArtistBtn.dataset.artistId = id;
+  applyFeedFiltersFromParams(new URLSearchParams(
+    Object.entries({ artist: id, q: query }).filter(([, v]) => v)
+  ));
+  applyFeedFilterChange();
+  const feedTop = document.getElementById("tab-feed");
+  if (feedTop && typeof feedTop.scrollIntoView === "function") {
+    feedTop.scrollIntoView({ block: "start" });
+  }
+}
+
 // --- Artist Dropdown Logic ---
 // Synchronous cache of artists for button text updates
 let _artistsCache = [];
@@ -445,7 +475,16 @@ const ACTIONS = {
   "toggle-logs-panel": () => toggleLogsPanel(),
   "set-log-level": el => setLogLevel(el),
   "toggle-settings-panel": () => toggleSettingsPanel(),
+  "toggle-assistant-panel": () => toggleAssistantPanel(),
+  "clear-assistant-chat": () => clearAssistantChat(),
+  "assistant-open-settings": () => openAssistantSettings(),
+  "assistant-suggestion": el => useAssistantSuggestion(el.dataset.prompt || ""),
+  "test-assistant-connection": () => testAssistantConnection(),
   "run-dedup": () => runDedup(),
+  "run-ai-dedup": () => runAiDedup(),
+  "confirm-dedup-suggestion": el => confirmDedupSuggestion(Number(el.dataset.id)),
+  "dismiss-dedup-suggestion": el => dismissDedupSuggestion(Number(el.dataset.id)),
+  "test-webhook": () => testWebhook(),
   "add-dedup-rule": () => addDedupRule(),
   "add-explicit-map-rule": () => addExplicitMapRule(),
   "toggle-artist-dropdown": () => toggleArtistDropdown(),
@@ -458,6 +497,7 @@ const ACTIONS = {
   "view-new-results": () => viewNewResults(),
   "toggle-search-source-menu": () => toggleSearchSourceMenu(),
   "toggle-tracked-dropdown": () => toggleTrackedDropdown(),
+  "backfill-artist-notes": () => backfillArtistNotes(),
   "export-artists": () => exportArtists(),
   "close-link-source-modal": () => closeLinkSourceModal(),
 };
@@ -588,7 +628,7 @@ document.addEventListener("keydown", e => {
     if (typeof linkSourceModal !== "undefined" && !linkSourceModal.classList.contains("hidden")) closeLinkSourceModal();
     if (!checkPopup.classList.contains("hidden")) closeCheckPopup();
     if (_isFeedFilterSheetOpen()) closeFeedFilters({ restoreFocus: true });
-    if (!logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden")) closeSidePanels();
+    if (!logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden") || !assistantPanel.classList.contains("hidden")) closeSidePanels();
     const srcMenu = document.getElementById("search-source-menu");
     if (srcMenu && !srcMenu.classList.contains("hidden")) closeSearchSourceMenu();
   }
@@ -933,7 +973,7 @@ function _renderActiveFilterChips() {
       chips.push({ kind: "sort", label: `Sort: ${SORT_FILTER_LABELS[activeSort] || activeSort}`, title: "Reset sort" });
     }
     container.innerHTML = chips.map(c =>
-      `<button type="button" class="chip chip-removable"${dataAttrs({ action: "remove-filter", filter: c.kind })} title="${esc(c.title)}" aria-label="${esc(c.title)}: ${esc(c.label)}">${esc(c.label)} <span class="chip-x" aria-hidden="true">✕</span></button>`
+      `<button type="button" class="chip chip-removable"${dataAttrs({ action: "remove-filter", filter: c.kind })} title="${esc(c.title)}" aria-label="${esc(c.title)}: ${esc(c.label)}">${esc(c.label)} <span class="ui-icon ui-icon-close chip-x" aria-hidden="true"></span></button>`
     ).join("");
   }
 
@@ -1562,11 +1602,19 @@ function hiddenReasonNote(r) {
     label = r.duplicate_title
       ? `Album/EP track from “${esc(r.duplicate_title)}”`
       : "Album/EP track";
+  } else if (r.hidden_reason === "dedup_ai") {
+    label = r.duplicate_title
+      ? `Duplicate of “${esc(r.duplicate_title)}” (AI suggestion)`
+      : "Duplicate release (AI suggestion)";
   } else {
     label = "Hidden (reason not recorded)";
   }
 
-  if (r.hidden_reason === "dedup_title" || r.hidden_reason === "dedup_track") {
+  if (
+    r.hidden_reason === "dedup_title" ||
+    r.hidden_reason === "dedup_track" ||
+    r.hidden_reason === "dedup_ai"
+  ) {
     const details = [
       r.duplicate_release_type,
       r.duplicate_release_date,
@@ -1698,10 +1746,8 @@ function renderReleaseCard(r) {
             ${esc(r.release_type)} · ${esc(dateLabel)}${relativeHtml}
             <span class="hint-group">
               ${r.is_visible === 0
-                ? `<button class="expand-btn"${dataAttrs({ action: "unhide-release", id: r.id })} title="Restore to feed">Unhide</button>`
-                : `<button type="button" class="hide-btn-inline"${dataAttrs({ action: "hide-release", id: r.id })} title="Hide from feed" aria-label="Hide ${esc(r.title)} from feed">
-                <img src="/static/assets/hidden.svg" alt="">
-              </button>`}
+                ? `<button class="expand-btn"${dataAttrs({ action: "unhide-release", id: r.id })} title="Restore to feed">${uiIcon("visible", "ui-icon-gap")}Unhide</button>`
+                : `<button type="button" class="hide-btn-inline"${dataAttrs({ action: "hide-release", id: r.id })} title="Hide from feed" aria-label="Hide ${esc(r.title)} from feed">${uiIcon("hidden")}</button>`}
               ${trackBtn}
               ${streamBtn}
               ${calendarBtn}

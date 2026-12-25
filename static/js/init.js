@@ -39,11 +39,15 @@ document.addEventListener("keydown", e => {
   const route = parseHash().route;
   const logsOpen = !logsPanel.classList.contains("hidden");
   const settingsOpen = !settingsPanel.classList.contains("hidden");
+  const assistantOpen = typeof assistantPanel !== "undefined" && assistantPanel
+    ? !assistantPanel.classList.contains("hidden")
+    : false;
+  const panelOpen = logsOpen || settingsOpen || assistantOpen;
 
   if (e.key === "/") {
     let input = null;
     if (logsOpen) input = document.getElementById("logs-search");
-    else if (settingsOpen) return;
+    else if (settingsOpen || assistantOpen) return;
     else if (route === "artists") input = document.getElementById("artist-search-input");
     else input = document.getElementById("feed-search-input");
     if (input) {
@@ -52,11 +56,11 @@ document.addEventListener("keydown", e => {
       if (typeof input.select === "function") input.select();
     }
   } else if (e.key === "c" || e.key === "C") {
-    if (route !== "feed" || logsOpen || settingsOpen) return;
+    if (route !== "feed" || panelOpen) return;
     e.preventDefault();
     toggleCheckPopup();
   } else if (e.key === "1" || e.key === "2") {
-    if (logsOpen || settingsOpen) return;
+    if (panelOpen) return;
     if (e.key === "1") {
       const hash = feedFilterHash();
       if (location.hash !== hash) location.hash = hash;

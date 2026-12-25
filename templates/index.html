@@ -7,21 +7,22 @@
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <script src="/static/js/themes.js?v=1"></script>
     <script>if (typeof applyCachedTheme === "function") applyCachedTheme();</script>
-    <link rel="stylesheet" href="/static/style.css?v=43">
+<link rel="stylesheet" href="/static/style.css?v=65">
 </head>
 <body>
     <header class="app-header">
         <h1>Music Release Tracker</h1>
         <nav>
-            <a href="#/feed" class="nav-link active" data-route="feed">Feed <span id="unseen-badge" class="badge hidden" title="Unseen releases">0</span></a>
-            <a href="#/artists" class="nav-link" data-route="artists">Artists</a>
+            <a href="#/feed" class="nav-link active" data-route="feed"><span class="ui-icon ui-icon-feed" aria-hidden="true"></span>Feed <span id="unseen-badge" class="badge hidden" title="Unseen releases">0</span></a>
+            <a href="#/artists" class="nav-link" data-route="artists"><span class="ui-icon ui-icon-users-people" aria-hidden="true"></span>Artists</a>
             <span class="nav-spacer"></span>
             <button type="button" id="global-scan-indicator" class="nav-btn nav-scan-indicator hidden" data-action="show-scan-progress" title="Show check progress">
                 <span class="check-spinner" aria-hidden="true"></span>
                 <span id="global-scan-label">Checking…</span>
             </button>
-            <button class="nav-btn nav-btn-quiet" id="logs-btn">Logs</button>
-            <button class="nav-btn nav-btn-quiet" id="settings-btn">Settings</button>
+            <button class="nav-btn nav-btn-quiet" id="assistant-btn"><span class="ui-icon ui-icon-brain" aria-hidden="true"></span>Assistant</button>
+            <button class="nav-btn nav-btn-quiet" id="logs-btn"><span class="ui-icon ui-icon-log" aria-hidden="true"></span>Logs</button>
+            <button class="nav-btn nav-btn-quiet" id="settings-btn"><span class="ui-icon ui-icon-settings-cog" aria-hidden="true"></span>Settings</button>
         </nav>
     </header>
     <div id="panel-scrim" class="panel-scrim hidden" data-action="close-side-panels"></div>
@@ -31,8 +32,8 @@
         <div class="logs-header">
             <h2>Scan Logs</h2>
             <div class="logs-actions">
-                <button id="clear-logs-btn" class="check-btn" data-action="clear-logs">Clear</button>
-                <button class="popup-close-btn" data-action="toggle-logs-panel" aria-label="Close logs">✕</button>
+                <button id="clear-logs-btn" class="check-btn" data-action="clear-logs"><span class="ui-icon ui-icon-close" aria-hidden="true"></span>Clear</button>
+                <button class="popup-close-btn" data-action="toggle-logs-panel" aria-label="Close logs"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
         </div>
         <div class="logs-toolbar">
@@ -54,7 +55,7 @@
     <div id="settings-panel" class="settings-panel hidden" role="dialog" aria-label="Settings">
         <div class="settings-header">
             <h2>Settings</h2>
-            <button class="popup-close-btn" data-action="toggle-settings-panel" aria-label="Close settings">✕</button>
+            <button class="popup-close-btn" data-action="toggle-settings-panel" aria-label="Close settings"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
         </div>
         <div class="settings-container">
             <div class="settings-section" id="settings-theme-section">
@@ -153,8 +154,57 @@
                 </div>
                 <p class="settings-hint">Subscribed calendars poll the feed about every 30 minutes. New reminder choices apply on the next refresh.</p>
             </div>
+            <div class="settings-section" id="settings-assistant-section">
+                <h3><span class="ui-icon ui-icon-brain" aria-hidden="true"></span>AI assistant</h3>
+                <p class="settings-hint">Connect an OpenAI-compatible chat-completions server (Ollama, LM Studio, llama.cpp, OpenRouter, etc.). The assistant can read your library, summarize releases, run note backfill and start release checks. It cannot edit notes or delete data.</p>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-llm-base-url">Base URL</label>
+                    <input type="text" id="setting-llm-base-url" class="settings-text" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                    <p class="settings-hint"><code>/v1/chat/completions</code> is appended when missing.</p>
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-llm-model">Model</label>
+                    <input type="text" id="setting-llm-model" class="settings-text" placeholder="e.g. llama3.1:8b" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-llm-api-key">API key <span class="settings-field-optional">(optional)</span></label>
+                    <input type="password" id="setting-llm-api-key" class="settings-text" placeholder="Not needed for local servers" autocomplete="new-password" data-change-action="save-settings">
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-llm-timeout">Timeout (seconds)</label>
+                    <div class="settings-number-row">
+                        <input type="number" id="setting-llm-timeout" class="settings-number" min="10" max="600" step="5" inputmode="numeric" data-change-action="save-settings">
+                    </div>
+                </div>
+                <div class="settings-toggles">
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-llm-note-backfill" data-change-action="save-settings">
+                        <span class="settings-toggle-label">Use AI to fill missing artist notes</span>
+                        <span class="settings-toggle-desc">Last resort</span>
+                    </label>
+                </div>
+                <p class="settings-hint">When enabled, <strong>Fill missing notes</strong> asks the model for one short factual note only after MusicBrainz/Wikidata/Wikipedia and profile location+genre yield nothing. It sees structured facts plus SoundCloud profile copy (cleaned of promo/contact text) and, when web search is enabled, a few public search snippets.</p>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-web-search-backend">Web search</label>
+                    <span class="select-wrap"><select id="setting-web-search-backend" class="sort-select" data-change-action="save-settings">
+                        <option value="ddg">DuckDuckGo (no setup)</option>
+                        <option value="searxng">SearXNG</option>
+                        <option value="off">Off</option>
+                    </select></span>
+                    <p class="settings-hint">Lets the assistant look up facts that are not in your library (artist identity, official pages). Results are treated as untrusted text.</p>
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-searxng-url">SearXNG URL</label>
+                    <input type="text" id="setting-searxng-url" class="settings-text" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                    <p class="settings-hint">Used when Web search is set to SearXNG. JSON output must be enabled on the instance.</p>
+                </div>
+                <div class="settings-maintenance">
+                    <button type="button" class="check-btn" data-action="test-assistant-connection"><span class="ui-icon ui-icon-globe" aria-hidden="true"></span>Test connection</button>
+                    <span id="assistant-test-status" class="settings-status" aria-live="polite"></span>
+                </div>
+            </div>
             <div class="settings-section">
-                <h3>Maintenance</h3>
+                <h3><span class="ui-icon ui-icon-toolbox" aria-hidden="true"></span>Maintenance</h3>
                 <p class="settings-hint">Scans store every fetched release, then hide duplicates with the same title and release type (album/EP/single), or SoundCloud tracks already on an album. MusicBrainz wins over Apple Music/Bandcamp/SoundCloud, which only fill in releases MB doesn't cover (yet). Hidden duplicates stay reviewable under Hidden only.</p>
                 <div class="settings-field">
                     <label class="settings-field-label" for="setting-dedup-date-window">Release date window</label>
@@ -166,17 +216,55 @@
                     <p class="settings-hint" id="setting-dedup-date-window-hint">Date difference allowance for mostly SoundCloud releases that happens a few days ahead of official release date.</p>
                 </div>
                 <div class="settings-maintenance">
-                    <button class="check-btn" data-action="run-dedup">Run Dedup Now</button>
+                    <button class="check-btn" data-action="run-dedup"><span class="ui-icon ui-icon-tool-calling" aria-hidden="true"></span>Run Dedup Now</button>
                     <span id="dedup-status" class="settings-status"></span>
+                </div>
+                <div class="settings-toggles">
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-llm-dedup-suggestions" data-change-action="save-settings">
+                        <span class="settings-toggle-label">AI duplicate suggestions</span>
+                    </label>
+                </div>
+                <p class="settings-hint">When enabled, <strong>Run AI Dedup</strong> asks the assistant to compare likely-duplicate pairs in your library and propose hiding one of each pair. Nothing is hidden until you confirm a suggestion — requires the AI assistant to be configured.</p>
+                <div class="settings-maintenance">
+                    <button class="check-btn" id="ai-dedup-btn" data-action="run-ai-dedup"><span class="ui-icon ui-icon-memory-search" aria-hidden="true"></span>Run AI Dedup</button>
+                    <span id="ai-dedup-status" class="settings-status" aria-live="polite"></span>
+                </div>
+                <div id="ai-dedup-list" class="dedup-list" aria-live="polite"></div>
+            </div>
+            <div class="settings-section">
+                <h3><span class="ui-icon ui-icon-webhook-out" aria-hidden="true"></span>Webhook</h3>
+                <p class="settings-hint">POST JSON to an external service when scans find new releases or on release day. Delivery is retried on server errors and network failures, and webhook problems are only logged — never fatal. The optional secret is sent as the <code>X-Webhook-Secret</code> header.</p>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-webhook-url">Webhook URL <span class="settings-field-optional">(optional)</span></label>
+                    <input type="text" id="setting-webhook-url" class="settings-text" placeholder="https://example.com/hook" spellcheck="false" autocomplete="off" data-change-action="save-settings">
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="setting-webhook-secret">Secret <span class="settings-field-optional">(optional)</span></label>
+                    <input type="password" id="setting-webhook-secret" class="settings-text" placeholder="Sent as X-Webhook-Secret header" autocomplete="new-password" data-change-action="save-settings">
+                </div>
+                <div class="settings-toggles">
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-webhook-on-scan" data-change-action="save-settings">
+                        <span class="settings-toggle-label">Notify after scans</span>
+                    </label>
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="setting-webhook-release-day" data-change-action="save-settings">
+                        <span class="settings-toggle-label">Release-day notifications</span>
+                    </label>
+                </div>
+                <div class="settings-maintenance">
+                    <button class="check-btn" data-action="test-webhook"><span class="ui-icon ui-icon-webhook-out" aria-hidden="true"></span>Send test webhook</button>
+                    <span id="webhook-test-status" class="settings-status" aria-live="polite"></span>
                 </div>
             </div>
             <div class="settings-section">
-                <h3>Title ignore rules</h3>
+                <h3><span class="ui-icon ui-icon-keyword-search" aria-hidden="true"></span>Title ignore rules</h3>
                 <p class="settings-hint">These text will be stripped when running duplicate removal (Dedup) task. By default, apple Music suffix such as “ - Single” and " - EP", and "(DJ Mix)" are ignored. But you make your own rules! Using * as a wildcard works. Quotes are not needed.</p>
                 <div id="dedup-list" class="dedup-list" aria-live="polite"></div>
                 <div class="dedup-add-row">
                     <input type="text" id="dedup-input" class="dropdown-search" placeholder='e.g. "(feat.*)"' maxlength="60" aria-label="New ignore rule">
-                    <button class="check-btn" id="dedup-add-btn" data-action="add-dedup-rule">Add</button>
+                    <button class="check-btn" id="dedup-add-btn" data-action="add-dedup-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
                 </div>
                 <span id="dedup-rules-status" class="settings-status" aria-live="polite"></span>
             </div>
@@ -187,7 +275,7 @@
                 <div class="dedup-add-row explicit-add-row">
                     <input type="text" id="explicit-censored-input" class="dropdown-search" placeholder='Censored' maxlength="60" aria-label="Censored form">
                     <input type="text" id="explicit-clean-input" class="dropdown-search" placeholder='Uncensored' maxlength="60" aria-label="Clean word">
-                    <button class="check-btn" id="explicit-add-btn" data-action="add-explicit-map-rule">Add</button>
+                    <button class="check-btn" id="explicit-add-btn" data-action="add-explicit-map-rule"><span class="ui-icon ui-icon-plus" aria-hidden="true"></span>Add</button>
                 </div>
                 <span id="explicit-status" class="settings-status" aria-live="polite"></span>
             </div>
@@ -195,6 +283,40 @@
                 <span id="settings-status" class="settings-status" aria-live="polite"></span>
             </div>
         </div>
+    </div>
+
+    <!-- AI Assistant Panel -->
+    <div id="assistant-panel" class="assistant-panel hidden" role="dialog" aria-label="AI assistant">
+        <div class="assistant-header">
+            <div class="assistant-title-wrap">
+                <h2><span class="ui-icon ui-icon-brain" aria-hidden="true"></span>Assistant</h2>
+                <span id="assistant-model-label" class="assistant-model">Not configured</span>
+            </div>
+            <div class="logs-actions">
+                <button type="button" id="assistant-export-btn" class="check-btn assistant-clear-btn" title="Download this conversation as JSON (for debugging)"><span class="ui-icon ui-icon-document" aria-hidden="true"></span>Export</button>
+                <button type="button" id="assistant-clear-btn" class="check-btn assistant-clear-btn" data-action="clear-assistant-chat" title="Clear conversation"><span class="ui-icon ui-icon-close" aria-hidden="true"></span>Clear</button>
+                <button type="button" class="popup-close-btn" data-action="toggle-assistant-panel" aria-label="Close assistant"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
+            </div>
+        </div>
+        <div class="assistant-messages-wrap">
+            <div id="assistant-messages" class="assistant-messages" aria-live="polite"></div>
+            <button type="button" id="assistant-jump-latest" class="assistant-jump-latest hidden" title="Scroll to the latest message" aria-label="Jump to latest message">
+                <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Jump to latest
+            </button>
+        </div>
+        <div id="assistant-setup" class="assistant-setup hidden">
+            <p><strong>Connect a model to start chatting.</strong></p>
+            <p class="settings-hint">Add an OpenAI-compatible Base URL and Model in Settings. Local servers such as Ollama or LM Studio don't need an API key.</p>
+            <button type="button" class="check-btn" data-action="assistant-open-settings">Open Settings</button>
+        </div>
+        <form id="assistant-form" class="assistant-form">
+            <textarea id="assistant-input" class="assistant-input" rows="2" placeholder="Ask about your library…" aria-label="Message the assistant" disabled></textarea>
+            <button type="submit" id="assistant-send-btn" class="assistant-send-btn" disabled aria-label="Send message" title="Send">
+                <svg class="assistant-send-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span class="assistant-stop-icon" aria-hidden="true"></span>
+            </button>
+        </form>
+        <p class="assistant-footnote">Can run note backfill and release checks on request. Enter to send · Shift+Enter for a new line.</p>
     </div>
 
     <main>
@@ -213,8 +335,9 @@
                     </div>
 
                     <div class="feed-search">
+                        <span class="ui-icon ui-icon-search" aria-hidden="true"></span>
                         <input type="search" id="feed-search-input" placeholder="Search titles or artists…" aria-label="Search releases" autocomplete="off" spellcheck="false">
-                        <button type="button" id="feed-search-clear" class="feed-search-clear hidden" data-action="clear-feed-search" aria-label="Clear release search" title="Clear search">✕</button>
+                        <button type="button" id="feed-search-clear" class="feed-search-clear hidden" data-action="clear-feed-search" aria-label="Clear release search" title="Clear search"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
                     </div>
 
                     <!-- Mobile only: opens the secondary-filter bottom sheet (source + sort).
@@ -227,7 +350,7 @@
                     <div class="filter-sheet" id="feed-filter-sheet" role="region" aria-label="More filters">
                         <div class="filter-sheet-head">
                             <span class="filter-sheet-title">More filters</span>
-                            <button type="button" class="popup-close-btn" data-action="close-feed-filters" aria-label="Close filters">✕</button>
+                            <button type="button" class="popup-close-btn" data-action="close-feed-filters" aria-label="Close filters"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
                         </div>
                         <div class="filter-sheet-body">
                             <label class="sort-control" title="Filter by source">
@@ -287,7 +410,7 @@
                     <div id="check-popup" class="check-popup hidden" role="dialog" aria-label="Check progress">
                         <div class="popup-header">
                             <span id="popup-title">Checking for new releases...</span>
-                            <button class="popup-close-btn" data-action="close-check-popup" aria-label="Minimize check progress">✕</button>
+                            <button class="popup-close-btn" data-action="close-check-popup" aria-label="Minimize check progress"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
                         </div>
 
                         <!-- Progress bar -->
@@ -299,7 +422,7 @@
 
                         <!-- Footer: pause/resume + sound toggle -->
                         <div class="popup-footer">
-                            <button id="pause-btn" class="pause-btn hidden" data-action="toggle-pause-check">⏸ Pause</button>
+                            <button id="pause-btn" class="pause-btn hidden" data-action="toggle-pause-check">Pause</button>
                             <label class="checkbox-label" title="Play a chime when a check finishes"><input type="checkbox" id="sound-enabled" checked> chime on completion</label>
                             <label class="checkbox-label" title="Show a desktop alert when a check finishes while this tab is in the background"><input type="checkbox" id="notify-enabled"> desktop alert</label>
                         </div>
@@ -326,7 +449,7 @@
                     <button type="button" id="reset-filters-btn" class="chip chip-clear hidden" data-action="reset-filters" title="Clear all filters">Clear all</button>
                 </div>
                 <div class="feed-results-actions">
-                    <button type="button" id="calendar-export-link" class="link-btn calendar-export-link" data-action="open-calendar-modal" title="Subscribe to or download upcoming releases as an .ics calendar">Calendar (.ics)</button>
+                    <button type="button" id="calendar-export-link" class="link-btn calendar-export-link" data-action="open-calendar-modal" title="Subscribe to or download upcoming releases as an .ics calendar"><span class="ui-icon ui-icon-export" aria-hidden="true"></span>Calendar (.ics)</button>
                     <button id="markallasseen" class="link-btn mark-seen-link">Mark All as Seen</button>
                 </div>
             </div>
@@ -355,7 +478,7 @@
                         </div>
                     </div>
                 </div>
-                <button id="artist-search-btn">Search</button>
+                <button id="artist-search-btn"><span class="ui-icon ui-icon-search" aria-hidden="true"></span>Search</button>
             </div>
             <p class="search-hint">Paste an MBID or an artist link from MusicBrainz, Apple Music, Spotify, SoundCloud, Bandcamp, Tidal, Qobuz, Amazon Music or YouTube.</p>
             <div id="search-results" class="search-results" aria-live="polite"></div>
@@ -370,8 +493,9 @@
                     </div>
                 </div>
                 <div class="import-export-bar">
-                    <button id="export-artists-btn" class="link-btn" data-action="export-artists" title="Download tracked artists as JSON">Export</button>
-                    <button id="import-btn" class="link-btn" title="Import artists from a JSON file">Import</button>
+                    <button id="backfill-notes-btn" class="link-btn" data-action="backfill-artist-notes" title="Fill blank artist notes from MusicBrainz/Wikidata/Wikipedia and linked profile metadata"><span class="ui-icon ui-icon-edit" aria-hidden="true"></span>Fill missing notes</button>
+                    <button id="export-artists-btn" class="link-btn" data-action="export-artists" title="Download tracked artists as JSON"><span class="ui-icon ui-icon-export" aria-hidden="true"></span>Export</button>
+                    <button id="import-btn" class="link-btn" title="Import artists from a JSON file"><span class="ui-icon ui-icon-import-download" aria-hidden="true"></span>Import</button>
                     <input type="file" id="import-file-input" accept=".json" style="display:none">
                 </div>
             </div>
@@ -387,7 +511,7 @@
         <div class="modal-content">
             <div class="modal-header">
                 <h3 id="link-source-title">Link Missing Source</h3>
-                <button class="popup-close-btn" data-action="close-link-source-modal" aria-label="Close link dialog">✕</button>
+                <button class="popup-close-btn" data-action="close-link-source-modal" aria-label="Close link dialog"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
             <div class="modal-body">
                 <p class="search-hint" id="link-source-hint">Search by name, or paste a direct link.</p>
@@ -405,7 +529,7 @@
         <div class="modal-content confirm-modal-content">
             <div class="modal-header">
                 <h3 id="confirm-modal-title">Confirm</h3>
-                <button type="button" class="popup-close-btn" id="confirm-modal-close" aria-label="Close confirmation">✕</button>
+                <button type="button" class="popup-close-btn" id="confirm-modal-close" aria-label="Close confirmation"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
             <div class="modal-body">
                 <p id="confirm-modal-message" class="confirm-modal-message"></p>
@@ -422,7 +546,7 @@
         <div class="modal-content artwork-modal-content">
             <div class="modal-header">
                 <h3 id="artwork-modal-title">Download album art</h3>
-                <button type="button" class="popup-close-btn" id="artwork-modal-close" aria-label="Close download dialog">✕</button>
+                <button type="button" class="popup-close-btn" id="artwork-modal-close" aria-label="Close download dialog"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
             <div class="modal-body">
                 <div class="artwork-preview-row">
@@ -454,7 +578,7 @@
         <div class="modal-content calendar-modal-content">
             <div class="modal-header">
                 <h3 id="calendar-modal-title">Calendar feed</h3>
-                <button type="button" class="popup-close-btn" id="calendar-modal-close" aria-label="Close calendar dialog">✕</button>
+                <button type="button" class="popup-close-btn" id="calendar-modal-close" aria-label="Close calendar dialog"><span class="ui-icon ui-icon-close" aria-hidden="true"></span></button>
             </div>
             <div class="modal-body">
                 <p id="calendar-modal-summary" class="calendar-summary">Loading upcoming releases…</p>
@@ -478,21 +602,22 @@
                 <p id="calendar-reminder-note" class="calendar-note"></p>
                 <div class="calendar-actions">
                     <button type="button" class="link-btn" data-action="close-calendar-modal">Close</button>
-                    <a class="check-btn calendar-download-btn" id="calendar-download-link" href="/api/calendar.ics">Download .ics</a>
+                    <a class="check-btn calendar-download-btn" id="calendar-download-link" href="/api/calendar.ics"><span class="ui-icon ui-icon-export" aria-hidden="true"></span>Download .ics</a>
                 </div>
             </div>
         </div>
     </div>
 
-    <script src="/static/js/core.js?v=26"></script>
-    <script src="/static/js/feed.js?v=42"></script>
-    <script src="/static/js/artists.js?v=34"></script>
-    <script src="/static/js/check.js?v=32"></script>
+    <script src="/static/js/core.js?v=30"></script>
+    <script src="/static/js/feed.js?v=47"></script>
+    <script src="/static/js/artists.js?v=38"></script>
+    <script src="/static/js/check.js?v=35"></script>
     <script src="/static/js/misc.js?v=24"></script>
-    <script src="/static/js/panels.js?v=32"></script>
+    <script src="/static/js/panels.js?v=38"></script>
+    <script src="/static/js/assistant.js?v=24"></script>
     <script src="/static/js/modal.js?v=28"></script>
     <script src="/static/js/calendar.js?v=2"></script>
-    <script src="/static/js/init.js?v=29"></script>
+    <script src="/static/js/init.js?v=30"></script>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>

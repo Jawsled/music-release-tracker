@@ -101,6 +101,7 @@ async def fake_sc_tracks(track_id):
     return []
 
 
+REAL_SC_PLAYLIST_TRACKS = app.soundcloud.get_playlist_tracks
 app.musicbrainz.get_release_tracks = fake_mb_tracks
 app.itunes.get_release_tracks = fake_itunes_tracks
 app.soundcloud.get_playlist_tracks = fake_sc_tracks
@@ -229,6 +230,103 @@ app.musicbrainz.get_release_tracks = boom
 status, data = asyncio.run(call_tracks("rg-err"))
 check("upstream failure -> error payload",
       status >= 500 and "error" in data, f"got {status} / {data.keys()}")
+
+# ---------- 13. SoundCloud playlist track stubs ----------
+check("tracklist validator accepts normal tracks",
+      app._tracklist_is_complete(titles(3)))
+check("tracklist validator accepts genuinely titled Untitled with length",
+      app._tracklist_is_complete([{"number": "1", "title": "Untitled", "length": 180000}]))
+check("tracklist validator rejects zero-length Untitled stubs",
+      not app._tracklist_is_complete([{"number": "1", "title": "Untitled", "length": 0}]))
+check("tracklist validator rejects empty/missing titles",
+      not app._tracklist_is_complete([{"number": "1", "title": "", "length": 1000}]))
+
+
+async def _verify_sc_stub_hydration():
+    sc = app.soundcloud
+    orig_get = sc._creds.get
+    orig_rl = sc._rate_limited_get
+    orig_json = sc._sc_get_json
+
+    async def fake_creds_get(client):
+        return "cid", "ver"
+
+    async def fake_rl(url, params=None):
+        return {"tracks": [
+            {"id": 1, "title": "First", "duration": 1000},
+            {"id": 2},
+            {"id": 3},
+        ]}
+
+    async def fake_json(url):
+        if "/tracks?ids=" in url:
+            return [
+                {"id": 2, "title": "Second", "duration": 2000},
+                {"id": 3, "title": "Third", "duration": 3000},
+            ]
+        raise RuntimeError(f"unexpected {url}")
+
+    sc._creds.get = fake_creds_get
+    sc._rate_limited_get = fake_rl
+    sc._sc_get_json = fake_json
+    try:
+        return await REAL_SC_PLAYLIST_TRACKS("123")
+    finally:
+        sc._creds.get = orig_get
+        sc._rate_limited_get = orig_rl
+        sc._sc_get_json = orig_json
+
+
+sc_tracks = asyncio.run(_verify_sc_stub_hydration())
+check("SC playlist fills ID-only stubs via bulk track lookup",
+      [t["title"] for t in sc_tracks] == ["First", "Second", "Third"] and
+      [t["length"] for t in sc_tracks] == [1000, 2000, 3000],
+      f"got {sc_tracks}")
+
+# Cached placeholder tracklists are rejected and refreshed instead of served.
+bad_key = "tracks:sc-placeholder-cache"
+db.cache_put(bad_key, json.dumps([{"number": "1", "title": "Untitled", "length": 0}]))
+fetch_calls = []
+
+
+async def recovered_tracks():
+    fetch_calls.append(1)
+    return [{"number": "1", "title": "Recovered", "length": 1234, "credits": []}]
+
+
+cached = asyncio.run(cache.cached(
+    bad_key, 60, recovered_tracks, validate=app._tracklist_is_complete
+))
+check("placeholder cache entry is refetched and replaced",
+      fetch_calls == [1] and cached[0]["title"] == "Recovered" and
+      json.loads(db.cache_get(bad_key)[0])[0]["title"] == "Recovered")
+
+# Endpoint falls back to the stored album track_titles when upstream is still
+# stub-only, without caching the placeholder list.
+sc_titles = ["London Song", "iPod Touch", "CSIRAC", "Delete"]
+sc_id = mk_release(
+    "soundcloud", "SC Stub Album", "Album", "2026-11-22",
+    mbid="2160903455", soundcloud_playlist_id="2160903455",
+    track_titles=sc_titles,
+)
+
+
+async def stub_sc_playlist(playlist_id):
+    return [{"number": "1", "title": "Untitled", "length": 0, "credits": []}]
+
+
+app.soundcloud.get_playlist_tracks = stub_sc_playlist
+status, data = asyncio.run(call_tracks("2160903455"))
+check("SC endpoint repairs stub tracklist from stored track_titles",
+      status == 200 and [t["title"] for t in data["tracks"]] == sc_titles,
+      f"got {status} / {[t.get('title') for t in data.get('tracks', [])]}")
+check("SC placeholder tracklist is not stored in cache",
+      db.cache_get(f"tracks:{sc_id}") is None)
+
+# A complete upstream list is left untouched even if it differs from stored.
+itunes_complete = [{"number": "1", "title": "Bonus Track", "length": 9000}]
+check("complete upstream list is returned untouched",
+      app._fill_tracks_from_stored_titles(itunes_complete, {"track_titles": json.dumps(sc_titles)}) == itunes_complete)
 
 print()
 if FAILURES:

@@ -798,6 +798,50 @@ async def get_artist_links(mbid: str) -> dict:
     }
 
 
+async def get_artist_facts(mbid: str) -> dict:
+    """Fetch structured identity facts for an artist in one request.
+
+    Used by the note backfill: type/area/begin date plus URL relationships
+    (which carry the exact Wikidata and Wikipedia links) and curated genres.
+    """
+    data = await _rate_limited_get(
+        f"{BASE_URL}/artist/{mbid}",
+        params={"inc": "url-rels+genres", "fmt": "json"},
+    )
+    urls: list[str] = []
+    for rel in data.get("relations") or []:
+        if rel.get("target-type") != "url":
+            continue
+        resource = (rel.get("url") or {}).get("resource", "")
+        if resource:
+            urls.append(resource)
+
+    area = data.get("area") or {}
+    begin_area = data.get("begin_area") or {}
+    life = data.get("life-span") or {}
+    genres = [
+        g.get("name", "")
+        for g in sorted(
+            data.get("genres") or [],
+            key=lambda g: g.get("count", 0),
+            reverse=True,
+        )
+        if g.get("name")
+    ]
+    return {
+        "disambiguation": data.get("disambiguation", "") or "",
+        "type": data.get("type", "") or "",
+        "country": data.get("country", "") or "",
+        "area": area.get("name", "") or "",
+        "begin_area": begin_area.get("name", "") or "",
+        "begin": life.get("begin", "") or "",
+        "end": life.get("end", "") or "",
+        "ended": bool(life.get("ended")),
+        "genres": genres,
+        "urls": urls,
+    }
+
+
 async def get_artist_release_count(mbid: str) -> int:
     """Number of official releases matching :func:`get_artist_releases`' filter.
 

@@ -1,4 +1,4 @@
-﻿// --- Hash router ---
+// --- Hash router ---
 const navLinks = document.querySelectorAll(".nav-link");
 const tabContents = document.querySelectorAll(".tab-content");
 
@@ -126,5 +126,24 @@ function sourceIcon(source, size = 16) {
   const src = icons[source];
   if (!src) return raw('');
   return raw(`<img src="${src}" alt="" class="source-icon-inline" style="width:${size}px;height:${size}px;">`);
+}
+
+// --- Monochrome UI icon helper (static/assets/*.svg) ---
+// Icons are rendered as CSS masks so currentColor adapts to every theme and
+// button state. Pass "ui-icon-gap" via extraClass for icon+label buttons.
+const _UI_ICON_NAMES = new Set([
+  "add-link-horizontal", "brain", "close", "document", "edit", "export",
+  "feed", "follow-add", "globe", "hidden", "human-approval",
+  "import-download", "keyword-search",
+  "link-off-horizontal", "log", "memory-search", "open", "plus", "remove",
+  "search", "settings-cog", "tool-calling", "toolbox", "undo",
+  "user-non-approval", "user-person", "users-people", "visible",
+  "webhook-in", "webhook-out",
+]);
+function uiIcon(name, extraClass = "") {
+  const key = String(name || "");
+  if (!_UI_ICON_NAMES.has(key)) return raw('');
+  const cls = `ui-icon ui-icon-${key}${extraClass ? ` ${extraClass}` : ""}`;
+  return raw(`<span class="${cls}" aria-hidden="true"></span>`);
 }
 

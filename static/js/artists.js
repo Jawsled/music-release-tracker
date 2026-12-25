@@ -360,6 +360,7 @@ async function searchArtists() {
   // a slow earlier response can never overwrite a newer one.
   const seq = ++_searchRequestSeq;
 
+  const searchBtnInnerHTML = searchBtn.innerHTML;
   searchBtn.disabled = true;
   searchBtn.textContent = "Searching...";
   searchResults.innerHTML = '<p class="status-msg">Searching…</p>';
@@ -393,7 +394,7 @@ async function searchArtists() {
     // Only the latest search owns the button state.
     if (seq === _searchRequestSeq) {
       searchBtn.disabled = false;
-      searchBtn.textContent = "Search";
+      searchBtn.innerHTML = searchBtnInnerHTML;
     }
   }
 }
@@ -506,6 +507,41 @@ async function loadArtists() {
   renderTrackedArtists();
 }
 
+async function backfillArtistNotes() {
+  const btn = document.getElementById("backfill-notes-btn");
+  if (btn && btn.disabled) return;
+  const btnInnerHTML = btn ? btn.innerHTML : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Filling notes…";
+  }
+  try {
+    let data = await api("/api/artists/backfill-notes", { method: "POST" });
+    while (data && data.running) {
+      if (btn) btn.textContent = `Filling notes… ${data.processed}/${data.total}`;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      data = await api("/api/artists/backfill-notes");
+    }
+    if (!data || !data.total) {
+      showToast("No missing notes to fill");
+    } else {
+      const bits = [`Filled ${data.filled} note${data.filled === 1 ? "" : "s"}`];
+      if (data.empty) bits.push(`${data.empty} left blank`);
+      if (data.failed) bits.push(`${data.failed} failed`);
+      showToast(bits.join(" · "));
+    }
+  } catch {
+    showToast("Could not fill artist notes — check Logs");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = btnInnerHTML;
+    }
+    loadArtists();
+    _refreshArtistsCache();
+  }
+}
+
 function renderTrackedArtistItem(a) {
       const archived = !!a.archived;
       const favorite = !!a.favorite;
@@ -600,11 +636,13 @@ function renderTrackedArtistItem(a) {
       dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "edit-disambiguation", id: a.id })}><img src="/static/assets/edit.svg" alt="" class="dropdown-icon dropdown-icon-mono"> Edit note…</button>`;
       dropdownItems += `<button class="dropdown-item danger"${dataAttrs({ action: "confirm-remove", id: a.id })}>Untrack</button>`;
       
+      const noteSourceLabel = ({ mb: "MusicBrainz", wikidata: "Wikidata", wikipedia: "Wikipedia", bandcamp: "Bandcamp", soundcloud: "SoundCloud", itunes: "Apple Music", llm: "AI" })[a.note_source] || "";
+      const noteTitle = noteSourceLabel ? ` title="Auto-filled from ${esc(noteSourceLabel)} — use Edit note to change"` : "";
       return `
         <div class="artist-item${archived ? " archived" : ""}">
           <div class="artist-identity" title="${esc(a.name)}${a.disambiguation ? ` — ${esc(a.disambiguation)}` : ""}">
             <span class="artist-name">${esc(a.name)}</span>
-            ${a.disambiguation ? `<span class="artist-disambig"> — ${esc(a.disambiguation)}</span>` : ""}
+            ${a.disambiguation ? `<span class="artist-disambig"${noteTitle}> — ${esc(a.disambiguation)}</span>` : ""}
             ${favorite ? `<span class="artist-favorite-badge" title="Favourite — checked first and pinned in the Favourites view.">★ Favourite</span>` : ""}
             ${archived ? `<span class="artist-archived-badge" title="Archived — skipped by full scans. Use “Check this artist” to scan it manually.">Archived</span>` : ""}
           </div>

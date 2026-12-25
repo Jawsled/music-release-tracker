@@ -548,6 +548,52 @@ async def _fetch_user(permalink: str) -> dict | None:
         return None
 
 
+async def get_artist_note_fields(permalink: str, include_description: bool = False) -> dict:
+    """Return structured SoundCloud profile fields for a short artist note.
+
+    Descriptions are excluded by default: on SoundCloud they are usually
+    promo/contact copy rather than factual artist identity text. Callers that
+    clean base text (the opt-in LLM pass) can request it explicitly.
+    """
+    permalink = (permalink or "").strip().strip("/")
+    if not permalink:
+        return {}
+    user = await _fetch_user(permalink)
+    if not isinstance(user, dict):
+        return {}
+    fields = {
+        "city": user.get("city") or "",
+        "country": user.get("country") or "",
+        "genre": user.get("genre") or "",
+    }
+    if include_description:
+        fields["description"] = user.get("description") or ""
+    return fields
+
+
+async def get_artist_profile_summary(permalink: str) -> dict:
+    """Lightweight profile stats used to validate a candidate artist link."""
+    permalink = (permalink or "").strip().strip("/")
+    if not permalink:
+        return {}
+    user = await _fetch_user(permalink)
+    if not isinstance(user, dict):
+        return {}
+    subscription = user.get("creator_subscription")
+    product_id = ""
+    if isinstance(subscription, dict):
+        product_id = str((subscription.get("product") or {}).get("id") or "")
+    return {
+        "username": user.get("username") or "",
+        "permalink": user.get("permalink") or permalink,
+        "followers": int(user.get("followers_count") or 0),
+        "tracks": int(user.get("track_count") or 0),
+        "playlists": int(user.get("playlist_count") or 0),
+        "verified": bool(user.get("verified")),
+        "artist_pro": product_id.startswith("creator-pro") or bool(user.get("artist")),
+    }
+
+
 async def _fetch_user_tracks(user_id: int) -> list[dict]:
     """Fetch all tracks for a SoundCloud user (paginated)."""
     client = _get_client()
@@ -765,6 +811,45 @@ def _playlist_track_entry(track: dict, number: int) -> dict:
     }
 
 
+async def _fetch_tracks_by_ids(track_ids: list[str]) -> dict[str, dict]:
+    """Fetch full track objects for playlist entries that arrive as stubs.
+
+    SoundCloud's playlist response now hydrates only the first few tracks and
+    leaves the rest as ``{id, kind, policy}`` stubs, so callers that just map
+    ``playlist["tracks"]`` end up with "Untitled" rows and 0:00 lengths. The
+    bulk ``/tracks?ids=...`` endpoint returns the full objects in one request.
+    """
+    ids = [str(tid) for tid in track_ids if tid]
+    if not ids:
+        return {}
+    out: dict[str, dict] = {}
+    for start in range(0, len(ids), 50):
+        chunk = ids[start:start + 50]
+        fetched: list = []
+        try:
+            data = await _sc_get_json(f"{API_URL}/tracks?ids={','.join(chunk)}")
+            if isinstance(data, list):
+                fetched = data
+            elif isinstance(data, dict):
+                fetched = data.get("collection") or data.get("tracks") or []
+        except Exception as e:
+            logger.warning(f"SoundCloud bulk track fetch failed: {e}")
+        for track in fetched:
+            if isinstance(track, dict) and track.get("id") is not None:
+                out[str(track["id"])] = track
+        # Fall back to individual lookups for anything the bulk call missed.
+        for tid in chunk:
+            if tid in out:
+                continue
+            try:
+                track = await _sc_get_json(f"{API_URL}/tracks/{tid}")
+            except Exception:
+                continue
+            if isinstance(track, dict):
+                out[tid] = track
+    return out
+
+
 async def get_artist_releases(permalink: str) -> list[dict]:
     """Fetch a user's album/EP playlists and their tracks.
 
@@ -859,8 +944,10 @@ async def get_playlist_permalink_url(playlist_id: str) -> str:
 async def get_playlist_tracks(playlist_id: str) -> list[dict]:
     """Fetch the tracklist of an album/EP playlist.
 
-    Uses the tracks embedded in the playlist object, falling back to the
-    paginated /playlists/{id}/tracks endpoint when they are omitted.
+    Uses the tracks embedded in the playlist object, filling in ID-only stubs
+    via the bulk tracks endpoint (the playlist response only hydrates the
+    first few tracks), falling back to the paginated tracks endpoint when the
+    embedded list is omitted entirely.
     """
     try:
         client = _get_client()
@@ -873,5 +960,18 @@ async def get_playlist_tracks(playlist_id: str) -> list[dict]:
     tracks = playlist.get("tracks") or []
     if not tracks and _int_or_none(playlist.get("track_count")):
         tracks = await _fetch_playlist_tracks_pages(playlist_id)
+
+    stub_ids = [
+        str(t.get("id"))
+        for t in tracks
+        if isinstance(t, dict) and t.get("id") is not None
+        and not (t.get("title") or "").strip()
+    ]
+    if stub_ids:
+        full_by_id = await _fetch_tracks_by_ids(stub_ids)
+        tracks = [
+            full_by_id.get(str(t.get("id")), t) if isinstance(t, dict) else t
+            for t in tracks
+        ]
 
     return [_playlist_track_entry(t, i) for i, t in enumerate(tracks, start=1)]

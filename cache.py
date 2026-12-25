@@ -32,6 +32,9 @@ TTL_TRACKS_FRESH = 24 * 3600    # 1 day (recently/future released albums)
 TTL_FRESH_DAYS = 30             # releases dated within ±this many days
 TTL_STREAMING = 24 * 3600       # 1 day
 TTL_MB_LINKS = 7 * 24 * 3600    # 7 days
+# Artist identity metadata (MB type/area/url-rels, Wikidata/Wikipedia
+# descriptions) changes rarely; cache it so note backfills stay cheap.
+TTL_ARTIST_FACTS = 30 * 24 * 3600  # 30 days
 # An artist's catalogue is normally only re-walked when a cheap upstream
 # count probe says it changed (see app._get_artist_catalog). The TTL is the
 # backstop for edits that don't change the count (dates, titles, credits):
@@ -131,22 +134,29 @@ async def cached(
     key: str,
     ttl: float,
     fetch: Callable[[], Awaitable],
+    validate: Callable[[object], bool] | None = None,
 ):
     """Return a cached value, or await ``fetch()`` and cache its result.
 
     ``fetch`` exceptions propagate (and are not cached), so callers keep their
-    existing upstream-error handling.
+    existing upstream-error handling. ``validate`` can reject an incomplete
+    cached value (e.g. a tracklist full of ID-only "Untitled" stubs) so it is
+    refetched; an invalid fetched value is returned but not stored.
     """
+    def _valid(value) -> bool:
+        return value is not None and (validate is None or bool(validate(value)))
+
     hit = _read(key, ttl)
-    if hit is not None:
+    if _valid(hit):
         return hit
 
     lock = _locks.setdefault(key, asyncio.Lock())
     async with lock:
         # Another waiter may have filled the cache while we blocked.
         hit = _read(key, ttl)
-        if hit is not None:
+        if _valid(hit):
             return hit
         payload = await fetch()
-        store(key, payload)
+        if _valid(payload):
+            store(key, payload)
         return payload

@@ -7,6 +7,7 @@ BACKUP/
 .tmp-verify/
 .tmp-verify2/
 .cpu-test/
+verify_dedup_fallback.py
 
 # dbs (personal data)
 *.db

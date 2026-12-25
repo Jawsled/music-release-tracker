@@ -439,6 +439,26 @@ async def resolve_profile(value: str, band_id: str | None = None) -> dict | None
     return _store(_profile_cache, host, profile)
 
 
+async def get_artist_note_fields(
+    bandcamp_url: str, band_id: str | None = None
+) -> dict:
+    """Return structured profile fields usable as a short artist note.
+
+    Only location/genre metadata is exposed; free-text bios are deliberately
+    ignored because they are often self-promotional.
+    """
+    profile = await resolve_profile(bandcamp_url, band_id=band_id)
+    if not profile:
+        return {}
+    details = await _band_details(profile["bandcamp_band_id"])
+    if not details:
+        return {}
+    return {
+        "location": details.get("location") or profile.get("country") or "",
+        "genre": details.get("genre") or "",
+    }
+
+
 async def _search_profiles(query: str) -> list[dict]:
     """Search Bandcamp's autocomplete endpoint for artist profiles.
 
