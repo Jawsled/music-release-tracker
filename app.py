@@ -407,12 +407,35 @@ _note_backfill_state = {
     "failed": 0,
     "started_at": "",
     "finished_at": "",
+    # Per-artist outcome details for the current/last run (kept out of the
+    # frequent UI polling snapshot; attached to still_missing by the
+    # assistant payload so failure/skip reasons are visible to the model).
+    "outcomes": {},
 }
 _note_backfill_task: asyncio.Task | None = None
 
 
+def _note_backfill_reason_counts() -> dict:
+    counts: dict[str, int] = {}
+    outcomes = _note_backfill_state.get("outcomes") or {}
+    for outcome in outcomes.values():
+        if not isinstance(outcome, dict):
+            continue
+        if outcome.get("status") == "filled":
+            continue
+        key = str(outcome.get("reason") or outcome.get("status") or "unknown")
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _note_backfill_snapshot() -> dict:
-    return dict(_note_backfill_state)
+    snapshot = {
+        key: value
+        for key, value in _note_backfill_state.items()
+        if key != "outcomes"
+    }
+    snapshot["reason_counts"] = _note_backfill_reason_counts()
+    return snapshot
 
 
 async def _run_note_backfill(artists: list[dict]) -> None:
@@ -428,8 +451,20 @@ async def _run_note_backfill(artists: list[dict]) -> None:
                     f"Note backfill failed for {artist.get('name', '')}: {e}",
                     extra={"detail": str(e)},
                 )
-                result = {"status": "error", "error": str(e)}
-        status = result.get("status")
+                result = {
+                    "status": "error",
+                    "reason": "provider_error",
+                    "error": str(e),
+                }
+        status = result.get("status") or "error"
+        outcome = {"status": status}
+        reason = str(result.get("reason") or "").strip()
+        detail = str(result.get("detail") or result.get("error") or "").strip()
+        if reason:
+            outcome["reason"] = reason
+        if detail:
+            outcome["detail"] = detail[:200]
+        state["outcomes"][str(artist["id"])] = outcome
         state["processed"] += 1
         if status == "filled":
             state["filled"] += 1
@@ -447,6 +482,13 @@ async def _run_note_backfill(artists: list[dict]) -> None:
             f"Artist notes backfill: filled {state['filled']}, "
             f"left blank {state['empty']}, failed {state['failed']}"
         )
+        if state["empty"] or state["failed"]:
+            reasons = ", ".join(
+                f"{key}={value}"
+                for key, value in sorted(_note_backfill_reason_counts().items())
+            )
+            if reasons:
+                summary += f" ({reasons})"
         _add_log("WARNING" if state["failed"] else "INFO", summary)
 
 
@@ -466,6 +508,7 @@ def _start_note_backfill() -> dict:
         "failed": 0,
         "started_at": now if artists else "",
         "finished_at": "" if artists else now,
+        "outcomes": {},
     })
     if artists:
         _add_log("INFO", f"Backfilling artist notes for {len(artists)} artist(s)...")
@@ -493,14 +536,23 @@ async def _wait_note_backfill(wait_seconds: float) -> None:
 
 def _missing_note_payload(limit: int = 100) -> dict:
     missing = db.get_artists_missing_note()
-    rows = [
-        {
+    outcomes = _note_backfill_state.get("outcomes") or {}
+    rows = []
+    for artist in missing[:limit]:
+        row = {
             "id": artist["id"],
             "name": artist.get("name") or "",
             "archived": bool(artist.get("archived")),
         }
-        for artist in missing[:limit]
-    ]
+        outcome = outcomes.get(str(artist["id"]))
+        if isinstance(outcome, dict):
+            if outcome.get("status"):
+                row["last_result"] = outcome["status"]
+            if outcome.get("reason"):
+                row["reason"] = outcome["reason"]
+            if outcome.get("detail"):
+                row["detail"] = outcome["detail"]
+        rows.append(row)
     return {
         "still_missing_count": len(missing),
         "still_missing": rows,
@@ -3745,6 +3797,29 @@ async def _assistant_ai_dedup_status(wait_seconds: int = 0) -> dict:
     )
 
 
+async def _assistant_run_regular_dedup() -> dict:
+    """Run the same deterministic rule-based dedup pass as Settings -> Run Dedup."""
+    result = await _dedupe_releases()
+    hidden = int(result.get("hidden") or 0)
+    restored = int(result.get("restored") or 0)
+    total_hidden = int(result.get("total_hidden") or 0)
+    _add_log(
+        "INFO",
+        f"Dedup (from assistant): hid {hidden} duplicate(s), "
+        f"restored {restored}, {total_hidden} total hidden",
+    )
+    return {
+        "status": "ok",
+        "hidden": hidden,
+        "restored": restored,
+        "total_hidden": total_hidden,
+        "message": (
+            f"Regular rule-based dedup finished: hid {hidden} duplicate(s), "
+            f"restored {restored}; {total_hidden} release(s) are now hidden."
+        ),
+    }
+
+
 assistant_tools.register_action_handlers(
     run_note_backfill=_assistant_run_note_backfill,
     note_backfill_status=_assistant_note_backfill_status,
@@ -3753,6 +3828,7 @@ assistant_tools.register_action_handlers(
     search_artist_sources=_assistant_search_artist_sources,
     run_ai_dedup=_assistant_run_ai_dedup,
     ai_dedup_status=_assistant_ai_dedup_status,
+    run_regular_dedup=_assistant_run_regular_dedup,
 )
 
 _ASSISTANT_MAX_ROUNDS = 8
@@ -3779,6 +3855,7 @@ _ASSISTANT_NON_CACHEABLE_TOOLS = frozenset({
     "list_dedup_suggestions",
     "run_ai_dedup",
     "get_ai_dedup_status",
+    "run_regular_dedup",
 })
 
 
@@ -3793,20 +3870,59 @@ def _assistant_system_prompt() -> str:
         "counts, notes, summaries, filling missing notes or checking for new "
         "releases; never invent library data. If a tool returns no matches, say so.\n"
         "ACTIONS:\n"
+        "- When asked to run/trigger the regular, rule-based or normal dedup "
+        "(for example 'trigger a regular dedup'), call run_regular_dedup. It "
+        "runs the deterministic title/type/tracklist pass immediately, hides "
+        "duplicates without confirmation cards and restores ones that no "
+        "longer duplicate; report hidden, restored and total_hidden from its "
+        "result. Do NOT use find_dedup_candidates or run_ai_dedup for this "
+        "request.\n"
         "- When asked to fill/backfill artist notes, call run_note_backfill. It "
-        "waits for the job and returns filled/empty/failed counts plus the "
-        "artists whose note is still missing. Report the outcome and list the "
-        "remaining missing artists from still_missing (mention if truncated); if "
-        "complete=false, call get_note_backfill_status with wait_seconds.\n"
+        "waits for the job and returns filled/empty/failed counts, reason_counts, "
+        "and the artists whose note is still missing with per-artist reason and "
+        "detail when available. Report the outcome and list the remaining missing "
+        "artists from still_missing with their short reason (mention if "
+        "truncated); if complete=false, call get_note_backfill_status with "
+        "wait_seconds.\n"
         "- When asked to check/scan for new releases, call run_release_check "
         "(optionally favorites_only or artist_id). It returns progress or the "
         "final summary with new releases and failures. If running=true, call "
         "get_release_check_status with wait_seconds until complete=true (or "
         "report progress if it is still running).\n"
         "- Only trigger these jobs when the user asks to; do not start them just "
-        "to answer a question. You cannot manually edit notes or delete artists, "
-        "and you cannot hide releases directly - duplicate hides are only "
+        "to answer a question. You cannot edit notes or delete artists directly, "
+        "and you cannot hide releases directly except by running the regular "
+        "rule-based dedup when explicitly asked (run_regular_dedup). Note "
+        "changes, individual duplicate hides, links and new artists are only "
         "proposed as confirmation cards the user must approve.\n"
+        "ARTIST NOTES:\n"
+        "- Backfill fills only blank, untouched notes; existing and manually "
+        "cleared notes are never overwritten automatically.\n"
+        "- To write or update one artist's note, first get their artist_id and "
+        "exact name with list_artists/get_artist, and research identity facts "
+        "with web_search when needed. Then call propose_artist_note with "
+        "artist_id, artist_name and one short factual plain-text note (max "
+        f"{artist_notes.NOTE_SUGGESTED_MAX_LEN} characters, no URLs, promo or "
+        "contact details). It creates a confirmation card; the user can edit "
+        "the text in the card before saving, and nothing is saved until they "
+        "click Save note. The tool result is only a proposal - never say a note "
+        "was saved before the user confirms the card.\n"
+        "- " + artist_notes.NOTE_STYLE_GUIDE + "\n"
+        "- When asked to review/find/propose better notes for existing weak, "
+        "short or unhelpful descriptions (only a country/nationality, only a "
+        "genre, generic role, etc.), call list_artists with "
+        "weak_note_only=true (page with limit/offset). Each row includes "
+        "weak_note_reason and weak_note_label. Research each artist with "
+        "web_search (and their linked sources if useful), then call "
+        "propose_artist_note once per artist to create a card. Do not just "
+        "list candidates when asked to propose: create a card for each artist "
+        "worth improving in the batch; several calls in one turn are fine. "
+        "Skip artists whose facts are too thin or ambiguous and say why; never "
+        "invent facts.\n"
+        "- If backfill leaves artists missing, explain the reported reasons "
+        "(for example llm_skip, llm_truncated, no_facts or llm_disabled). You "
+        "may offer to research a specific artist with web_search and propose a "
+        "note card, but do not invent facts.\n"
         "PROPOSALS (links and new artists):\n"
         "- To fix a missing source link or add a recommended artist, first gather "
         "candidates: search_artist_sources for platform profiles, or web_search "
@@ -3832,7 +3948,9 @@ def _assistant_system_prompt() -> str:
         "- Card state belongs to the UI: never list which artists have pending, "
         "confirmed or rejected cards from memory. Only report cards you actually "
         "created in this turn (from tool results) and what failed. Earlier "
-        "assistant messages may be wrong - the APP STATE block is authoritative.\n"
+        "assistant messages may be wrong - the APP STATE block is authoritative. "
+        "A dedup pair marked Not a duplicate in APP STATE was dismissed and must "
+        "never be proposed again.\n"
         "- Never claim you re-showed or re-triggered existing cards. Cards stay in "
         "the chat; if the user cannot see them, suggest scrolling up, and only "
         "re-propose what APP STATE says does not exist.\n"
@@ -3868,22 +3986,50 @@ def _assistant_system_prompt() -> str:
         "titles/snippets. Say when a fact comes from the web, and if the tool "
         "returns an error (for example search is turned off), answer without it "
         "and mention that web search is unavailable.\n"
-        "DEDUP CANDIDATES AND AI SUGGESTIONS:\n"
+        "DEDUP (THREE DISTINCT FLOWS):\n"
         "- Hidden releases are already hidden duplicates (auto-dedup or manual), "
         "NOT visible candidates awaiting review. Never describe the hidden "
         "count as dedup candidates.\n"
-        "- When asked whether visible releases are duplicate candidates or to "
-        "find/propose possible duplicates, call find_dedup_candidates "
-        "(deterministic heuristic pairs among visible releases; it does not "
-        "call the model and hides nothing). Report its total_candidates count "
-        "briefly, then call propose_dedup_hide with release_a_id and "
-        "release_b_id (plus a short reason) for each plausible pair so the user "
-        "gets confirmation cards in the chat. Do not end with only a raw list "
-        "of pairs; every pair worth acting on needs its own card.\n"
+        "- Regular/rule-based dedup: call run_regular_dedup when the user asks "
+        "to run/trigger the regular dedup. It applies immediately with no "
+        "cards; report hidden, restored and total_hidden. Never answer that "
+        "request with find_dedup_candidates or run_ai_dedup.\n"
+        "- Heuristic candidate review: when asked whether visible releases are "
+        "duplicate candidates or to find/propose possible duplicates, call "
+        "find_dedup_candidates (deterministic heuristic pairs among visible "
+        "releases; it does not call the model and hides nothing). It returns "
+        "at most 25 pairs per call and supports limit + offset; check "
+        "returned, total_candidates, has_more and next_offset. For a next "
+        "batch, call it again with offset=next_offset (never restart at 0 and "
+        "never ask for limit above 25). Pairs already decided (dismissed as "
+        "Not a duplicate or confirmed) are permanently skipped. Candidates "
+        "already require dates within a few days of each other (a year-only "
+        "or month-only date counts as its whole range), so never propose "
+        "pairs whose dates are years apart; if propose_dedup_hide refuses a "
+        "pair, report that instead of claiming a card.\n"
+        "- A confirmation card is created ONLY by a successful "
+        "propose_dedup_hide tool call in the same turn. Plain text creates no "
+        "cards: never say cards were shown, proposed or re-proposed unless "
+        "the matching propose_dedup_hide calls returned proposals. For each "
+        "plausible candidate pair worth acting on, call propose_dedup_hide "
+        "with release_a_id and release_b_id (plus a short reason) in the same "
+        "turn so the user gets a confirmation card. Do not end with only a "
+        "raw list of pairs.\n"
+        "- Judge each candidate yourself before proposing it: candidates are "
+        "heuristic only and many are not duplicates. Never propose a pair "
+        "whose titles differ in remixer (different remixers, remix vs "
+        "original, single remix vs a 'Remixes' collection), part/volume "
+        "number (pt. 1 vs pt. 2), or version cut (extended, radio edit, "
+        "acoustic, VIP, club, dub, instrumental, live). The same remixer on "
+        "both sides and collaborator-only differences (feat./with/prod. by) "
+        "are fine. If propose_dedup_hide refuses a pair, report the refusal "
+        "instead of claiming a card.\n"
         "- To inspect stored AI duplicate suggestions, call "
         "list_dedup_suggestions (pending by default; supports confirmed, "
-        "dismissed, stale, all). To show a pending suggestion as a chat card, "
-        "call propose_dedup_hide with that suggestion_id.\n"
+        "dismissed, stale, all). Dismissed suggestions carry status_label "
+        "'Not a duplicate' and must not be proposed again. To show a pending "
+        "suggestion as a chat card, call propose_dedup_hide with that "
+        "suggestion_id.\n"
         "- To run AI duplicate suggestions, call run_ai_dedup only when the "
         "user asks. It requires 'AI duplicate suggestions' enabled in Settings "
         "-> Maintenance and a configured assistant; if it returns an error, "
@@ -3899,9 +4045,11 @@ def _assistant_system_prompt() -> str:
         "reply. Never auto-hide: nothing is hidden until the user clicks "
         "Confirm hide on the card (or in Settings -> Maintenance). Never "
         "claim a release was hidden unless a tool result confirms it.\n"
-        "- You cannot confirm or dismiss AI dedup suggestions yourself: tell "
-        "the user to review the Confirm hide / Dismiss buttons on the card or "
-        "in Settings -> Maintenance. Dismissing leaves both rows visible.\n"
+        "- You cannot confirm or dismiss dedup suggestions yourself: tell the "
+        "user to use the Confirm hide / Not a duplicate buttons on the card or "
+        "in Settings -> Maintenance. Dismissing marks the pair 'Not a "
+        "duplicate', leaves both rows visible, and is persisted so neither "
+        "candidate nor AI runs suggest that pair again.\n"
         "REALITY:\n"
         "- You only act through tool calls. Never say you are searching or "
         "working in the background, or that results will arrive later: when your "
@@ -4012,13 +4160,20 @@ def _assistant_tool_summary(name: str, result) -> str:
         return str(result["error"])[:160]
     if name == "search_artist_sources":
         return f"{len(result.get('results') or [])} candidate(s)"
-    if name in ("propose_artist_link", "propose_artist_add", "propose_dedup_hide"):
+    if name in (
+        "propose_artist_link",
+        "propose_artist_add",
+        "propose_artist_note",
+        "propose_dedup_hide",
+    ):
         proposal = result.get("proposal")
         if not isinstance(proposal, dict):
             return str(result.get("message") or "no proposal")[:160]
         kind = proposal.get("kind")
         if kind == "link_source":
             return f"link {proposal.get('label', '')} for {proposal.get('artist_name', '')}"
+        if kind == "artist_note":
+            return f"note for {proposal.get('artist_name', '')}: {proposal.get('note', '')}"[:160]
         if kind == "dedup_hide":
             hide = proposal.get("hide") or {}
             keeper = proposal.get("keeper") or {}
@@ -4036,14 +4191,23 @@ def _assistant_tool_summary(name: str, result) -> str:
     if name == "summarize_releases":
         return f"total {result.get('total', 0)} release(s)"
     if name == "find_dedup_candidates":
-        return (
+        summary = (
             f"{result.get('returned', 0)} of "
             f"{result.get('total_candidates', 0)} candidate pair(s)"
         )
+        if result.get("next_offset") is not None:
+            summary += f", next_offset {result.get('next_offset')}"
+        return summary
     if name == "list_dedup_suggestions":
         return (
             f"{result.get('total_matching', 0)} "
             f"{result.get('status_filter', '')} suggestion(s)"
+        )
+    if name == "run_regular_dedup":
+        return (
+            f"hid {result.get('hidden', 0)}, restored "
+            f"{result.get('restored', 0)}, "
+            f"{result.get('total_hidden', 0)} total hidden"
         )
     if name in ("run_ai_dedup", "get_ai_dedup_status"):
         if result.get("error"):
@@ -4062,7 +4226,13 @@ def _assistant_tool_summary(name: str, result) -> str:
     if name == "list_artists":
         artists = result.get("artists")
         returned = result.get("returned", len(artists) if isinstance(artists, list) else 0)
-        return f"{returned} artist(s) listed"
+        weak = sum(
+            1 for a in (artists if isinstance(artists, list) else [])
+            if isinstance(a, dict) and a.get("weak_note_reason")
+        )
+        return f"{returned} artist(s) listed" + (
+            f" ({weak} weak note(s))" if weak else ""
+        )
     if name == "get_artist":
         return str(result.get("name") or "")[:80]
     if name == "get_release_details":
@@ -4076,6 +4246,7 @@ def _assistant_tool_summary(name: str, result) -> str:
             return f"running {result.get('processed', 0)}/{result.get('total', 0)}"
         return (
             f"filled {result.get('filled', 0)}, left blank {result.get('empty', 0)}, "
+            f"failed {result.get('failed', 0)}, "
             f"missing {result.get('still_missing_count', 0)}"
         )
     if name in ("run_release_check", "get_release_check_status"):
@@ -4086,6 +4257,40 @@ def _assistant_tool_summary(name: str, result) -> str:
         return json.dumps(result, ensure_ascii=False)[:120]
     except (TypeError, ValueError):
         return ""
+
+
+_ASSISTANT_CARD_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\b(?:i(?:'ve| have)?|i\s+just)\s+(?:now\s+)?(?:successfully\s+|correctly\s+)?"
+    r"(?:created|proposed|shown|show(?:ed)?|displayed|added|triggered|"
+    r"generated|presented|re-?proposed|put|placed)\b[^.\n]{0,100}\bcards?\b"
+    r"|\b(?:cards?)\s+(?:are|is|should\s+be|will\s+be|were)\s+(?:now\s+)?"
+    r"(?:visible|shown|displayed|ready|in\s+the\s+chat|above|below)\b"
+    r"|\b(?:created|proposed|shown|displayed|triggered|generated|presented)\s+"
+    r"(?:the\s+)?(?:next\s+)?(?:batch\s+of\s+)?(?:\d+\s+)?"
+    r"(?:duplicate[- ]hide\s+|confirmation\s+|proposal\s+|dedup\s+)?cards?\b"
+    r"|\bhere\s+(?:are|is)\b[^.\n]{0,50}\bcards?\b"
+    r"|\bcards?\s+(?:for|in)\s+the\s+chat\b"
+    r")",
+    re.IGNORECASE,
+)
+_ASSISTANT_CARD_CLAIM_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|nothing|without|failed|fail|couldn't|could not|"
+    r"can't|cannot|didn't|did not|don't|do not|won't|would|if|should)\b",
+    re.IGNORECASE,
+)
+
+
+def _assistant_claims_cards(content: str) -> bool:
+    """True when a final reply claims confirmation cards were created/shown."""
+    text = str(content or "")
+    if not text or not re.search(r"\bcards?\b", text, re.IGNORECASE):
+        return False
+    for match in _ASSISTANT_CARD_CLAIM_RE.finditer(text):
+        window = text[max(0, match.start() - 70):match.end()]
+        if not _ASSISTANT_CARD_CLAIM_NEGATION_RE.search(window):
+            return True
+    return False
 
 
 async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, context: str = "") -> dict:
@@ -4105,6 +4310,65 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
     tools_used: list[str] = []
     trace: list[dict] = []
     tool_cache: dict[str, dict] = {}
+    proposal_count = 0
+    card_claim_retry = False
+    # Token usage across this turn's model calls, surfaced in the chat
+    # footer as a novelty meter (some servers report no usage at all).
+    usage_totals: dict = {
+        "rounds": 0,
+        "steps": 0,
+        "tool_cache_hits": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "cached_reported": False,
+        "last_prompt_tokens": 0,
+        "context_window": int(
+            config.get("context_window") or llm.DEFAULT_CONTEXT_WINDOW
+        ),
+        "model_time_ms": 0,
+        "reported": False,
+    }
+
+    def accumulate_usage(reply: dict, duration_ms: int) -> None:
+        raw = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
+        if raw:
+            usage_totals["reported"] = True
+
+        def _num(*keys: str) -> int:
+            for key in keys:
+                value = raw.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return int(value)
+            return 0
+
+        prompt = _num("prompt_tokens", "input_tokens")
+        completion = _num("completion_tokens", "output_tokens")
+        # Prompt-cache hits, when the server reports them (OpenAI-style
+        # prompt_tokens_details.cached_tokens or top-level variants).
+        details = raw.get("prompt_tokens_details")
+        if not isinstance(details, dict):
+            details = {}
+        cached = 0
+        for source in (details, raw):
+            for key in ("cached_tokens", "cache_read_input_tokens",
+                        "cache_hit_tokens"):
+                value = source.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    cached = int(value)
+                    break
+            if cached:
+                break
+        if cached or "cached_tokens" in details or "cached_tokens" in raw:
+            usage_totals["cached_reported"] = True
+        usage_totals["rounds"] += 1
+        usage_totals["prompt_tokens"] += prompt
+        usage_totals["completion_tokens"] += completion
+        usage_totals["cached_tokens"] += cached
+        usage_totals["last_prompt_tokens"] = prompt
+        usage_totals["total_tokens"] += _num("total_tokens") or prompt + completion
+        usage_totals["model_time_ms"] += duration_ms
 
     def emit(event: dict) -> None:
         if on_event is None:
@@ -4121,6 +4385,7 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
             "tools_used": tools_used,
             "model": config.get("model", ""),
             "trace": trace,
+            "usage": dict(usage_totals),
         }
         emit({"type": "reply", **result})
         return result
@@ -4172,11 +4437,45 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
         async with _assistant_llm_sem:
             reply = await llm.chat(messages, tools=tools, config=config)
         round_ms = int((time.perf_counter() - round_started) * 1000)
+        accumulate_usage(reply, round_ms)
         # Thinking entry goes before this round's tool entries in the trace.
         record_thinking(round_no, reply, round_ms)
         calls = reply.get("tool_calls") or []
         if not calls:
             content = (reply.get("content") or "").strip()
+            if (
+                not card_claim_retry
+                and proposal_count == 0
+                and _assistant_claims_cards(content)
+                and round_no < _ASSISTANT_MAX_ROUNDS
+            ):
+                # Plain text never renders a card, so a reply that claims cards
+                # without any successful proposal call is wrong. Give the model
+                # one corrective round to actually call propose_* tools.
+                card_claim_retry = True
+                _add_log(
+                    "WARNING",
+                    "AI assistant claimed cards without a proposal tool call; "
+                    "asking it to retry",
+                )
+                messages.append({"role": "assistant", "content": content})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "No confirmation/proposal card was actually created in "
+                        "this turn because no proposal tool returned a proposal. "
+                        "Do not claim cards exist in plain text. If the user "
+                        "asked for duplicate cards and you have candidate pairs "
+                        "or pending suggestion ids in the tool results above, "
+                        "call propose_dedup_hide now for each pair you meant to "
+                        "show (release_a_id + release_b_id, or suggestion_id), "
+                        "with a short reason. If a call was refused (for example "
+                        "already marked Not a duplicate), explain that instead. "
+                        "If you were not asked to create cards, correct your "
+                        "reply so it does not say cards were shown."
+                    ),
+                })
+                continue
             if str(reply.get("finish_reason") or "") == "length":
                 trunc_note = (
                     "_(Response truncated: the model reached its output token "
@@ -4226,6 +4525,9 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
                 cache_key = f"{name}\x00{args_key}"
             cached = tool_cache.get(cache_key) if cacheable else None
             cached_hit = cached is not None
+            usage_totals["steps"] += 1
+            if cached_hit:
+                usage_totals["tool_cache_hits"] += 1
             tool_started = time.perf_counter()
             if cached_hit:
                 result = cached
@@ -4251,6 +4553,7 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
             }
             if isinstance(result, dict) and isinstance(result.get("proposal"), dict):
                 entry["proposal"] = result["proposal"]
+                proposal_count += 1
             trace.append(entry)
             emit({"type": "tool_end", **entry})
             messages.append({
@@ -4270,6 +4573,7 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
     final_started = time.perf_counter()
     async with _assistant_llm_sem:
         final = await llm.chat(messages, tools=None, config=config)
+    accumulate_usage(final, int((time.perf_counter() - final_started) * 1000))
     record_thinking(
         _ASSISTANT_MAX_ROUNDS + 1, final, int((time.perf_counter() - final_started) * 1000)
     )
@@ -4356,7 +4660,10 @@ async def assistant_test(request: Request):
         body = {}
     overrides = {
         key: body.get(key)
-        for key in ("base_url", "model", "api_key", "timeout")
+        for key in (
+            "base_url", "model", "api_key", "timeout",
+            "max_tokens", "max_tokens_enabled",
+        )
         if key in body
     }
     if overrides.get("base_url") is not None:
@@ -4445,6 +4752,9 @@ async def get_settings():
     settings.setdefault("llm_model", "")
     settings.setdefault("llm_api_key", "")
     settings.setdefault("llm_timeout", str(llm.DEFAULT_TIMEOUT))
+    settings.setdefault("llm_max_tokens", str(llm.DEFAULT_MAX_TOKENS))
+    settings.setdefault("llm_max_tokens_enabled", "1")
+    settings.setdefault("llm_context_window", str(llm.DEFAULT_CONTEXT_WINDOW))
     settings.setdefault("llm_note_backfill", "0")
     settings.setdefault("web_search_backend", websearch.DEFAULT_BACKEND)
     settings.setdefault("searxng_url", websearch.DEFAULT_SEARXNG_URL)
@@ -4535,6 +4845,26 @@ async def save_settings(request: Request):
             except (TypeError, ValueError):
                 continue
             value = str(max(llm.MIN_TIMEOUT, min(timeout, llm.MAX_TIMEOUT)))
+        if key == "llm_max_tokens":
+            try:
+                max_tokens = int(float(str(value).strip()))
+            except (TypeError, ValueError):
+                continue
+            value = str(
+                max(llm.MIN_MAX_TOKENS, min(max_tokens, llm.MAX_MAX_TOKENS))
+            )
+        if key == "llm_max_tokens_enabled":
+            value = "1" if str(value).strip().lower() in (
+                "1", "true", "yes", "on",
+            ) else "0"
+        if key == "llm_context_window":
+            try:
+                window = int(float(str(value).strip()))
+            except (TypeError, ValueError):
+                continue
+            value = str(
+                max(llm.MIN_CONTEXT_WINDOW, min(window, llm.MAX_CONTEXT_WINDOW))
+            )
         if key == "llm_note_backfill":
             value = "1" if str(value).strip().lower() in (
                 "1", "true", "yes", "on",
@@ -4688,11 +5018,30 @@ async def run_dedup_suggestions():
 @app.get("/api/dedup-suggestions")
 async def list_dedup_suggestions():
     """All suggestions (any status) with embedded release rows + counts."""
+    suggestions = []
+    for row in db.get_dedup_suggestions():
+        item = dict(row)
+        item["status_label"] = db.dedup_suggestion_status_label(item.get("status"))
+        item["not_duplicate"] = (
+            item.get("status") == db.DEDUP_SUGGESTION_DISMISSED
+        )
+        suggestions.append(item)
+    counts = {
+        name: db.count_dedup_suggestions(name)
+        for name in (
+            db.DEDUP_SUGGESTION_PENDING,
+            db.DEDUP_SUGGESTION_CONFIRMED,
+            db.DEDUP_SUGGESTION_DISMISSED,
+            db.DEDUP_SUGGESTION_STALE,
+        )
+    }
+    counts["not_duplicate"] = counts[db.DEDUP_SUGGESTION_DISMISSED]
+    counts["all"] = db.count_dedup_suggestions()
     return {
         "running": _ai_dedup_state["running"],
         "summary": _ai_dedup_state["summary"],
-        "suggestions": db.get_dedup_suggestions(),
-        "counts": {"pending": db.count_dedup_suggestions(db.DEDUP_SUGGESTION_PENDING)},
+        "suggestions": suggestions,
+        "counts": counts,
     }
 
 
@@ -4756,8 +5105,23 @@ def _confirm_dedup_hide(
                 suggestion_id, hide_row["id"], keeper_row["id"],
             )
         db.set_dedup_suggestion_status(suggestion_id, db.DEDUP_SUGGESTION_CONFIRMED)
+        db.set_dedup_pair_decision(
+            suggestion["artist_id"],
+            hide_row["id"],
+            keeper_row["id"],
+            db.DEDUP_PAIR_DECISION_CONFIRMED,
+            origin="ai",
+            reason=str(suggestion.get("reason") or ""),
+        )
         prefix = "AI dedup"
     else:
+        db.set_dedup_pair_decision(
+            hide_row.get("artist_id"),
+            hide_row["id"],
+            keeper_row["id"],
+            db.DEDUP_PAIR_DECISION_CONFIRMED,
+            origin="candidate_card",
+        )
         prefix = "Dedup (confirmed from assistant card)"
     _add_log("INFO",
              f"{prefix}: hid '{hide_row['title']}' as duplicate of "
@@ -4792,21 +5156,130 @@ async def confirm_dedup_proposal(body: DedupProposalConfirmRequest):
     return _confirm_dedup_hide(None, body.release_a_id, body.release_b_id)
 
 
+class DedupProposalDismissRequest(BaseModel):
+    suggestion_id: int | None = None
+    release_a_id: int | None = None
+    release_b_id: int | None = None
+
+
+def _dismiss_dedup_pair(
+    suggestion_id: int | None,
+    release_a_id: int | None,
+    release_b_id: int | None,
+) -> dict:
+    """Record a duplicate pair as "Not a duplicate" and stop re-suggesting it.
+
+    Works for stored AI suggestions (``suggestion_id``) and assistant-proposed
+    heuristic pairs (two release ids). Both releases stay visible.
+    """
+    if suggestion_id is not None:
+        suggestion = db.get_dedup_suggestion(suggestion_id)
+        if suggestion is None:
+            return {"status": "error", "message": "Suggestion not found."}
+        if suggestion["status"] == db.DEDUP_SUGGESTION_DISMISSED:
+            return {
+                "status": "ok",
+                "suggestion_id": suggestion_id,
+                "status_label": db.DEDUP_DISMISSED_LABEL,
+                "label": db.DEDUP_DISMISSED_LABEL,
+                "already_dismissed": True,
+            }
+        if suggestion["status"] != db.DEDUP_SUGGESTION_PENDING:
+            return {"status": "error", "message": "Suggestion is no longer pending."}
+        db.set_dedup_suggestion_status(
+            suggestion_id, db.DEDUP_SUGGESTION_DISMISSED
+        )
+        db.set_dedup_pair_decision(
+            suggestion["artist_id"],
+            suggestion["hide_release"],
+            suggestion["keeper_release"],
+            db.DEDUP_PAIR_DECISION_NOT_DUPLICATE,
+            origin="ai",
+            reason=str(suggestion.get("reason") or ""),
+        )
+        _add_log(
+            "INFO",
+            f"AI dedup: dismissed suggestion {suggestion_id} as "
+            f"'{db.DEDUP_DISMISSED_LABEL}'",
+        )
+        return {
+            "status": "ok",
+            "suggestion_id": suggestion_id,
+            "artist_id": suggestion["artist_id"],
+            "release_a_id": suggestion["hide_release"],
+            "release_b_id": suggestion["keeper_release"],
+            "status_label": db.DEDUP_DISMISSED_LABEL,
+            "label": db.DEDUP_DISMISSED_LABEL,
+        }
+
+    if (
+        release_a_id is None
+        or release_b_id is None
+        or release_a_id == release_b_id
+    ):
+        return {
+            "status": "error",
+            "message": "Provide suggestion_id or two different release IDs.",
+        }
+    row_a = db.get_release_with_artist(release_a_id)
+    row_b = db.get_release_with_artist(release_b_id)
+    if not row_a or not row_b:
+        missing = release_a_id if not row_a else release_b_id
+        return {"status": "error", "message": f"Release {missing} was not found."}
+    if row_a.get("artist_id") != row_b.get("artist_id"):
+        return {
+            "status": "error",
+            "message": "Both releases must belong to the same artist.",
+        }
+    db.set_dedup_pair_decision(
+        row_a["artist_id"],
+        release_a_id,
+        release_b_id,
+        db.DEDUP_PAIR_DECISION_NOT_DUPLICATE,
+        origin="candidate_card",
+    )
+    _add_log(
+        "INFO",
+        f"Dedup: marked '{row_a.get('title') or release_a_id}' + "
+        f"'{row_b.get('title') or release_b_id}' as "
+        f"'{db.DEDUP_DISMISSED_LABEL}'",
+    )
+    return {
+        "status": "ok",
+        "artist_id": row_a["artist_id"],
+        "release_a_id": release_a_id,
+        "release_b_id": release_b_id,
+        "status_label": db.DEDUP_DISMISSED_LABEL,
+        "label": db.DEDUP_DISMISSED_LABEL,
+    }
+
+
 @app.post("/api/dedup-suggestions/{suggestion_id}/dismiss")
 async def dismiss_dedup_suggestion(suggestion_id: int):
-    """Dismiss a suggestion; both releases stay visible."""
+    """Dismiss a suggestion as Not a duplicate; both releases stay visible."""
     suggestion = db.get_dedup_suggestion(suggestion_id)
     if suggestion is None:
         return {"status": "error", "message": "Suggestion not found."}
     if suggestion["status"] != db.DEDUP_SUGGESTION_PENDING:
         return {"status": "error", "message": "Suggestion is no longer pending."}
-    db.set_dedup_suggestion_status(suggestion_id, db.DEDUP_SUGGESTION_DISMISSED)
-    return {"status": "ok"}
+    return _dismiss_dedup_pair(suggestion_id, None, None)
+
+
+@app.post("/api/dedup-proposals/dismiss")
+async def dismiss_dedup_proposal(body: DedupProposalDismissRequest):
+    """Dismiss an assistant dedup-hide card (stored suggestion or pair)."""
+    if body.suggestion_id:
+        return _dismiss_dedup_pair(body.suggestion_id, None, None)
+    return _dismiss_dedup_pair(
+        None, body.release_a_id, body.release_b_id
+    )
 
 
 class DedupProposalUndoRequest(BaseModel):
     suggestion_id: int | None = None
     release_id: int | None = None
+    release_a_id: int | None = None
+    release_b_id: int | None = None
 
 
 def _restore_dedup_hidden(release_id: int) -> str | None:
@@ -4831,13 +5304,19 @@ def _restore_dedup_hidden(release_id: int) -> str | None:
     return row.get("title") or ""
 
 
-def _undo_dedup_hide(suggestion_id: int | None, release_id: int | None) -> dict:
+def _undo_dedup_hide(
+    suggestion_id: int | None,
+    release_id: int | None,
+    release_a_id: int | None = None,
+    release_b_id: int | None = None,
+) -> dict:
     """Revert a confirmed/dismissed dedup decision back to pending.
 
     Confirmed: un-hides the release dedup hid (see ``_restore_dedup_hidden``)
-    and re-opens the suggestion so it can be decided again. Dismissed: only
-    re-opens the suggestion. Heuristic assistant pairs (no suggestion row)
-    restore the given release id.
+    and re-opens the suggestion/pair so it can be decided again. Dismissed:
+    only re-opens it (and clears the persisted Not a duplicate decision so the
+    pair can be suggested again). Heuristic assistant pairs (no suggestion
+    row) restore the release that was hidden, if any.
     """
     if suggestion_id is not None:
         suggestion = db.get_dedup_suggestion(suggestion_id)
@@ -4853,17 +5332,45 @@ def _undo_dedup_hide(suggestion_id: int | None, release_id: int | None) -> dict:
         if suggestion["status"] == db.DEDUP_SUGGESTION_CONFIRMED:
             restored = _restore_dedup_hidden(suggestion["hide_release"])
         db.set_dedup_suggestion_status(suggestion_id, db.DEDUP_SUGGESTION_PENDING)
+        db.clear_dedup_pair_decision(
+            suggestion["artist_id"],
+            suggestion["hide_release"],
+            suggestion["keeper_release"],
+        )
         if restored:
             _add_log("INFO",
                      f"AI dedup: undid hide of '{restored}' "
                      f"(suggestion {suggestion_id} re-opened)")
         return {"status": "ok", "restored": bool(restored),
-                "title": restored or ""}
+                "title": restored or "",
+                "status_label": db.dedup_suggestion_status_label(
+                    db.DEDUP_SUGGESTION_PENDING
+                )}
+
+    if release_a_id is not None and release_b_id is not None:
+        restored = None
+        for rid in (release_a_id, release_b_id):
+            restored = _restore_dedup_hidden(rid)
+            if restored:
+                break
+        db.clear_dedup_pair_decision_for_pair(release_a_id, release_b_id)
+        if restored:
+            _add_log(
+                "INFO",
+                f"Dedup (undone from assistant card): restored '{restored}'",
+            )
+        return {
+            "status": "ok",
+            "restored": bool(restored),
+            "title": restored or "",
+            "status_label": "Pending",
+        }
 
     if release_id is None:
         return {"status": "error",
-                "message": "Provide suggestion_id or release_id."}
+                "message": "Provide suggestion_id, release pair or release_id."}
     restored = _restore_dedup_hidden(release_id)
+    db.clear_dedup_pair_decisions_for_release(release_id)
     if restored:
         _add_log("INFO",
                  f"Dedup (undone from assistant card): restored '{restored}'")
@@ -4883,9 +5390,13 @@ async def undo_dedup_proposal(body: DedupProposalUndoRequest):
     pair). Never touches link/add-artist proposals."""
     if body.suggestion_id:
         return _undo_dedup_hide(body.suggestion_id, None)
+    if body.release_a_id is not None and body.release_b_id is not None:
+        return _undo_dedup_hide(
+            None, None, body.release_a_id, body.release_b_id
+        )
     if body.release_id is None:
         return {"status": "error",
-                "message": "Provide suggestion_id or release_id."}
+                "message": "Provide suggestion_id, release pair or release_id."}
     return _undo_dedup_hide(None, body.release_id)
 
 

@@ -180,7 +180,7 @@
             <details class="settings-section settings-details" id="settings-assistant-section" aria-label="AI Assistant">
                 <summary class="settings-summary"><span class="ui-icon ui-icon-thinking-atom" aria-hidden="true"></span><span class="settings-summary-title">AI Assistant</span></summary>
                 <div class="settings-section-body">
-                    <p class="settings-hint">Connect an OpenAI-compatible server such as Ollama, LM Studio, llama.cpp, or OpenRouter. The assistant can read your library and run note backfill and release checks; it cannot edit notes or delete data.</p>
+                    <p class="settings-hint">Connect an OpenAI-compatible server such as Ollama, LM Studio, llama.cpp, or OpenRouter. The assistant can read your library, run note backfill and release checks, and propose note, link, artist and duplicate-hide changes as confirmation cards (proposed notes can be edited in the card before saving). Nothing is saved, linked or hidden without your click, and it cannot delete data.</p>
                     <div class="settings-field">
                         <label class="settings-field-label" for="setting-llm-base-url">Base URL</label>
                         <input type="text" id="setting-llm-base-url" class="settings-text" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" autocomplete="off" data-change-action="save-settings">
@@ -199,6 +199,24 @@
                         <div class="settings-number-row">
                             <input type="number" id="setting-llm-timeout" class="settings-number" min="10" max="600" step="5" inputmode="numeric" data-change-action="save-settings">
                         </div>
+                    </div>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-max-tokens">Max output tokens</label>
+                        <div class="settings-number-row">
+                            <input type="text" id="setting-llm-max-tokens" class="settings-number" inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" data-change-action="save-settings" aria-describedby="setting-llm-max-tokens-hint">
+                        </div>
+                        <label class="checkbox-label settings-inline-check">
+                            <input type="checkbox" id="setting-llm-max-tokens-enabled" data-change-action="save-settings">
+                            Send max_tokens parameter
+                        </label>
+                        <p class="settings-hint" id="setting-llm-max-tokens-hint">Type any value from 256 to 32768 (default 4096). Uncheck “Send max_tokens parameter” to omit the field and use the server default. Reasoning models think before answering and need a higher budget; a low value can truncate replies or leave notes empty.</p>
+                    </div>
+                    <div class="settings-field">
+                        <label class="settings-field-label" for="setting-llm-context-window">Context window (tokens)</label>
+                        <div class="settings-number-row">
+                            <input type="text" id="setting-llm-context-window" class="settings-number" inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" data-change-action="save-settings">
+                        </div>
+                        <p class="settings-hint">Display only: drives the context-fill ring in the assistant footer. It is not sent to the server — the server's own window governs. Default 32768.</p>
                     </div>
                     <div class="settings-toggles">
                         <label class="settings-toggle">
@@ -346,13 +364,17 @@
             <button type="button" class="check-btn" data-action="assistant-open-settings">Open Settings</button>
         </div>
         <form id="assistant-form" class="assistant-form">
-            <textarea id="assistant-input" class="assistant-input" rows="2" placeholder="Ask about your library…" aria-label="Message the assistant" disabled></textarea>
+            <textarea id="assistant-input" class="assistant-input" rows="2" placeholder="Enter to send · Shift+Enter for a new line" aria-label="Message the assistant" disabled></textarea>
             <button type="submit" id="assistant-send-btn" class="assistant-send-btn" disabled aria-label="Send message" title="Send">
                 <svg class="assistant-send-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 <span class="assistant-stop-icon" aria-hidden="true"></span>
             </button>
         </form>
-        <p class="assistant-footnote">Can run note backfill and release checks on request. Enter to send · Shift+Enter for a new line.</p>
+        <div class="assistant-footnote" id="assistant-usage" aria-live="polite">
+            <span class="assistant-meter" id="assistant-meter-gauge" title="Last turn: model rounds · tool steps · generation speed"><span class="ui-icon ui-icon-meter-gauge" aria-hidden="true"></span><span class="assistant-meter-text">— turns · — steps · — tok/s</span></span>
+            <span class="assistant-meter" id="assistant-meter-token" title="Session token total"><span class="ui-icon ui-icon-token-usage-storage" aria-hidden="true"></span><span class="assistant-meter-text">— tok · cache hit —%</span></span>
+            <span class="assistant-meter assistant-meter-context" id="assistant-meter-context" title="Context window fill (last request vs configured window)"><svg class="assistant-context-ring" viewBox="0 0 24 24" aria-hidden="true"><circle class="assistant-context-track" cx="12" cy="12" r="9"></circle><circle class="assistant-context-fill" cx="12" cy="12" r="9" stroke-dasharray="56.55" stroke-dashoffset="56.55"></circle></svg><span class="assistant-meter-text">—%</span></span>
+        </div>
     </div>
 
     <main>

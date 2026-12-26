@@ -14,7 +14,7 @@ Local-first web app that tracks new releases from MusicBrainz, iTunes, Bandcamp 
 - **Sources and themes:** Toggle each source in Settings. Pick a built-in theme or edit colors in Custom.
 - **Settings layout:** Collapsible General, AI Assistant, Dedup / Maintenance, Calendar and Integrations sections keep preferences separate from the run/test controls in **Logs > Maintenance**.
 - **Artist notes:** Free-text notes per artist, with automatic backfill from MusicBrainz, Wikidata, Wikipedia and Bandcamp/SoundCloud data. Manual notes are never overwritten.
-- **AI assistant (optional):** A chat panel that can answer questions about your library, run note backfill and checks, and propose duplicate hides for your approval. Needs your own OpenAI-compatible server.
+- **AI assistant (optional):** A chat panel that can answer questions about your library, run note backfill and checks, and propose notes, links, new artists and duplicate hides for your approval. Needs your own OpenAI-compatible server.
 - **AI dedup suggestions (optional):** The model judges likely-duplicate pairs; the app picks the survivor by source priority and only proposes hiding the other. Nothing is auto-hidden.
 - **Webhook notifications (optional):** POST JSON to your own endpoint when a scan finds new releases or on release day.
 - **Backup:** Export artists as JSON, or stop the app and copy `music-release-tracker.db`. The app also writes automatic snapshots to `BACKUP/`.
@@ -91,9 +91,10 @@ Unhiding any release marks it user-preferred (`dedup_ignored = 1`), so later ded
 
 Click **Assistant** in the header: it opens a side panel like Logs and Settings.
 
-- **Read tools:** library overview, artist list and details, release lists and summaries, duplicate candidates, stored AI dedup suggestions.
-- **Actions:** start note backfill, release checks and AI dedup jobs, then report results. Manual notes are never overwritten.
-- **Confirm cards:** duplicate hides, artist links and artist adds appear as cards. Nothing happens until you click Confirm. The assistant cannot edit notes, hide releases or delete artists directly.
+- **Read tools:** library overview, artist list and details, release lists and summaries, paged duplicate candidates, stored AI dedup suggestions. Heuristic candidates are pre-filtered deterministically: pairs whose titles describe distinct versions (different remixers, remix vs original, mismatched part/volume numbers, or differing version cuts such as extended or radio edit) are never suggested.
+- **Actions:** run regular rule-based dedup immediately (same pass as **Run Dedup**), start note backfill, release checks and AI dedup jobs, then report results. Manual notes are never overwritten.
+- **Confirm cards:** artist notes, artist links, artist adds and duplicate hides appear as cards. Nothing is saved, linked or hidden until you click the card's confirm button. Note cards are editable before saving, and confirmed notes are written as manual notes, so automatic backfill never overwrites them; the assistant cannot edit notes, individual duplicate hides or delete artists directly. Dismissing a duplicate card labels it **Not a duplicate**, leaves both rows visible, and persists the decision so candidate and AI runs do not suggest that pair again.
+- **Weak-note review:** ask the assistant to find or improve weak notes (for example only a country/nationality or genre) and it can filter with `list_artists(weak_note_only=true)`, research candidates, and propose concise replacement cards. Notes follow the library's compact style: usually 20-60 characters (max 80), such as `UK drum and bass producer` or `Electronic side project by K.Flay and Jason Suwito`.
 - **History:** chat turns live in browser `localStorage`, not the database. The server keeps no conversation state.
 - **Web search (optional):** DuckDuckGo (default), a SearXNG instance, or Off. Results are cached 10 minutes and treated as untrusted text.
 
@@ -103,7 +104,7 @@ Setup: in Settings > AI Assistant, set a Base URL, Model and optional API key. U
 - LM Studio: `http://127.0.0.1:1234/v1`
 - llama.cpp server: `http://127.0.0.1:8080/v1`
 
-Use a model that supports OpenAI-style tool calling. Without tool support it can chat but cannot inspect your library. Timeout defaults to 180 seconds (10 to 600).
+Use a model that supports OpenAI-style tool calling. Without tool support it can chat but cannot inspect your library. Timeout defaults to 180 seconds (10 to 600); max output tokens is directly typeable, defaults to 4096 (256 to 32768), and can be raised for reasoning models that spend tokens thinking before answering. Uncheck **Send max_tokens parameter** to omit the field entirely and use the server's default budget. The panel footer shows the same meter schema for every server: last turn's rounds, tool steps and tok/s; the session token total with a cache-hit rate (prompt-cache when the server reports it, otherwise tool-result cache hits); and a ring showing the last request's prompt tokens against the configured context window (display only, default 32768).
 
 Chat messages and the tool results needed to answer them are sent to your configured Base URL. With a local server they stay on your computer. The API key is stored in plain text in the local settings table and sent only as a Bearer token to that Base URL.
 
@@ -111,9 +112,9 @@ Chat messages and the tool results needed to answer them are sent to your config
 
 All AI features are off until configured. No new dependencies are needed; the app uses the existing `httpx` client.
 
-- **Chat:** Suggested prompts cover recent-release summaries, possible duplicates, note backfill and new release checks. Tool activity shows live as the model works, then collapses into an Activity block.
-- **Note backfill:** With "Use AI to fill missing artist notes" on, the model is the last provider, after MusicBrainz, Wikidata, Wikipedia and Bandcamp/SoundCloud data. It receives compact identity facts and must drop promo and contact text. Only blank notes are filled. Results are cached by prompt version, Base URL, model and fact hash.
-- **AI dedup:** Enable suggestions in Settings > Dedup / Maintenance, then use **Logs > Maintenance > Run AI Dedup**. Local heuristics pick candidate pairs (title similarity, date proximity, album/EP family; max 10 per artist, 50 per run). The model judges each pair; the app picks the survivor by source priority (MusicBrainz > Apple Music > Bandcamp > SoundCloud). Suggestions can be reviewed as chat cards in the Assistant, with Confirm hide / Dismiss. Confirming re-validates the pair first. Nothing is auto-hidden.
+- **Chat:** Suggested prompts cover recent-release summaries, possible duplicates, note backfill, weak-note review and new release checks. Tool activity shows live as the model works, then collapses into an Activity block.
+- **Note backfill:** With "Use AI to fill missing artist notes" on, the model is the last provider, after MusicBrainz, Wikidata, Wikipedia and Bandcamp/SoundCloud data. It receives compact identity facts (including more public search snippets when structured data is thin) and must drop promo and contact text. Generated notes follow the library's compact 20-60 character style (hard max 80). Only blank notes are filled. Results are cached by prompt version, Base URL, model and fact hash; each remaining missing artist reports a reason such as `llm_skip`, `llm_truncated`, `llm_rejected`, `no_facts` or `llm_disabled`.
+- **AI dedup:** Enable suggestions in Settings > Dedup / Maintenance, then use **Logs > Maintenance > Run AI Dedup**. Local heuristics pick candidate pairs (title similarity, dates within 7 days of each other — partial `YYYY`/`YYYY-MM` dates count as their whole period, so a few days of imprecision is allowed but never years apart — and album/EP family; max 10 per artist, 50 per run). The model judges each pair; the app picks the survivor by source priority (MusicBrainz > Apple Music > Bandcamp > SoundCloud). Suggestions can be reviewed as chat cards in the Assistant, with Confirm hide / Not a duplicate. Confirming re-validates the pair first. Dismissing (on an AI suggestion or a heuristic candidate card) records the pair as **Not a duplicate** so neither candidate nor AI runs suggest it again, and the model's own "not a duplicate" verdicts are remembered the same way. Nothing is auto-hidden.
 
 ## Webhook notifications
 
@@ -151,7 +152,7 @@ All events share one envelope:
 
 ## Database
 
-SQLite (`music-release-tracker.db`) with five active tables: `artists`, `releases`, `meta` (settings and internal state), `api_cache` (upstream response cache) and `dedup_suggestions` (AI dedup proposals). Older databases may also have an unused legacy `release_artists` table.
+SQLite (`music-release-tracker.db`) with six active tables: `artists`, `releases`, `meta` (settings and internal state), `api_cache` (upstream response cache), `dedup_suggestions` (AI dedup proposals) and `dedup_pair_decisions` (persisted "Not a duplicate"/confirmed pair decisions). Older databases may also have an unused legacy `release_artists` table.
 
 `init_db()` upgrades existing files in place on startup: missing tables, columns and indexes are added automatically, and schema changes are additive, so old databases keep working. See [Hidden releases](#hidden-releases) for `hidden_reason` values in `releases`.
 

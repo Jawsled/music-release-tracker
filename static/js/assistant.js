@@ -7,12 +7,18 @@ const _assistantModelLabel = document.getElementById("assistant-model-label");
 const _assistantForm = document.getElementById("assistant-form");
 const _assistantInput = document.getElementById("assistant-input");
 const _assistantSendBtn = document.getElementById("assistant-send-btn");
+const _assistantUsageEl = document.getElementById("assistant-usage");
+const _assistantGaugeEl = document.getElementById("assistant-meter-gauge");
+const _assistantTokenEl = document.getElementById("assistant-meter-token");
+const _assistantContextEl = document.getElementById("assistant-meter-context");
+const _ASSISTANT_CONTEXT_WINDOW_DEFAULT = 32768;
+const _ASSISTANT_CONTEXT_RING_CIRC = 56.55; // 2 * PI * r(9)
 
 const _ASSISTANT_STORAGE_KEY = "mrt_assistant_chat_v1";
 const _ASSISTANT_MAX_STORED = 40;
 const _ASSISTANT_MAX_HISTORY = 30;
 
-let _assistantStatus = { configured: false, model: "", baseUrl: "", noteBackfill: false };
+let _assistantStatus = { configured: false, model: "", baseUrl: "", noteBackfill: false, contextWindow: _ASSISTANT_CONTEXT_WINDOW_DEFAULT };
 let _assistantMessages = [];
 let _assistantBusy = false;
 let _assistantError = "";
@@ -22,6 +28,39 @@ let _assistantAbort = null;
 let _assistantBusyTimer = null;
 let _assistantBusyStartedAt = 0;
 let _assistantSavedScrollTop = null;
+let _assistantLastUsage = null;
+let _assistantSessionUsage = {
+  prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+  rounds: 0, steps: 0, tool_cache_hits: 0,
+  cached_tokens: 0, cached_reported: false,
+};
+// Footer meters survive page reloads and server restarts: the session
+// totals and last turn's usage live in localStorage, not just in memory.
+const _ASSISTANT_USAGE_STORAGE_KEY = "mrt_assistant_usage_v1";
+try {
+  const savedUsage = JSON.parse(localStorage.getItem(_ASSISTANT_USAGE_STORAGE_KEY) || "null");
+  if (savedUsage && typeof savedUsage === "object") {
+    if (savedUsage.last && typeof savedUsage.last === "object") {
+      _assistantLastUsage = savedUsage.last;
+    }
+    if (savedUsage.session && typeof savedUsage.session === "object") {
+      for (const key of Object.keys(_assistantSessionUsage)) {
+        if (typeof savedUsage.session[key] === "number") {
+          _assistantSessionUsage[key] = savedUsage.session[key];
+        }
+      }
+      _assistantSessionUsage.cached_reported = savedUsage.session.cached_reported === true;
+    }
+  }
+} catch { /* corrupted storage is fine, start from zero */ }
+function _saveAssistantUsage() {
+  try {
+    localStorage.setItem(_ASSISTANT_USAGE_STORAGE_KEY, JSON.stringify({
+      last: _assistantLastUsage,
+      session: _assistantSessionUsage,
+    }));
+  } catch { /* storage full/blocked: meters just won't persist */ }
+}
 // Keys ("s<msg>:<step>" / "L:<i>") of expanded trace rows, kept across
 // re-renders so streaming events and proposal updates don't collapse them.
 const _assistantOpenRows = new Set();
@@ -62,6 +101,20 @@ function _cleanAssistantProposal(raw) {
         followers: Number(raw.evidence.followers) || 0,
         matching_releases: Number(raw.evidence.matching_releases) || 0,
       } : null,
+    };
+  }
+  if (raw.kind === "artist_note") {
+    const artistId = Number(raw.artist_id) || 0;
+    const artistName = String(raw.artist_name || "").slice(0, 200);
+    const note = String(raw.note || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (!artistId || !artistName || !note) return null;
+    return {
+      kind: "artist_note",
+      artist_id: artistId,
+      artist_name: artistName,
+      note,
+      previous_note: String(raw.previous_note || "").replace(/\s+/g, " ").trim().slice(0, 200),
+      previous_source: String(raw.previous_source || "").slice(0, 20),
     };
   }
   if (raw.kind === "add_artist") {
@@ -191,6 +244,7 @@ function _cleanAssistantTrace(raw) {
       proposal,
       resolution,
       resolutionMessage: typeof entry.resolutionMessage === "string" ? entry.resolutionMessage.slice(0, 200) : "",
+      notDuplicatePersisted: entry.notDuplicatePersisted === true,
     });
   }
   return out;
@@ -232,11 +286,13 @@ function _assistantWelcomeHtml() {
   return html`
     <div class="assistant-welcome">
       <strong>Ask about your release library.</strong>
-      <p>I can look up tracked artists, find possible duplicate releases, fill missing notes, trigger release checks, and summarize releases for any time period.</p>
+      <p>I can look up tracked artists, find possible duplicate releases, run regular dedup, fill or improve notes, trigger release checks, and summarize releases for any time period.</p>
       <div class="assistant-suggestions">
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Summarize releases from the last 90 days.">${uiIcon("document", "ui-icon-gap")}Summarize releases from the last 90 days</button>
+        <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Run the regular rule-based dedup now and report what changed.">${uiIcon("tool-call-star", "ui-icon-gap")}Run regular dedup</button>
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Find visible releases that might be duplicates and propose any plausible ones so I can confirm.">${uiIcon("memory-search", "ui-icon-gap")}Find possible duplicates</button>
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Run a note backfill and tell me which artists are still missing a note.">${uiIcon("edit", "ui-icon-gap")}Fill missing notes and report who is left</button>
+        <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Find artists with weak, too-short notes (like only a country or genre) and propose concise replacement notes as cards.">${uiIcon("edit", "ui-icon-gap")}Improve weak notes</button>
         <button type="button" class="assistant-suggestion" data-action="assistant-suggestion" data-prompt="Check all artists for new releases and report what you find.">${uiIcon("tool-call-star", "ui-icon-gap")}Check for new releases</button>
       </div>
     </div>
@@ -499,9 +555,11 @@ function _assistantToolIconName(entry) {
     case "get_note_backfill_status": return "edit";
     case "propose_artist_link": return "add-link-horizontal";
     case "propose_artist_add": return "follow-add";
+    case "propose_artist_note": return "edit";
     case "propose_dedup_hide": return "human-approval";
     case "run_ai_dedup":
     case "get_ai_dedup_status":
+    case "run_regular_dedup":
     case "run_release_check":
     case "get_release_check_status": return "tool-call-star";
     default: return "tool-call-star";
@@ -671,7 +729,9 @@ function _assistantDedupProposalHtml(proposal, msgIndex, stepIndex, resolution, 
     ? ` ${Math.round(proposal.confidence * 100)}%`
     : "";
   const matched = _assistantDedupMatched(proposal.hide, proposal.keeper);
-  const statusText = _assistantResolutionText(resolution, resolutionMessage);
+  const statusText = resolution === "dismissed"
+    ? "Not a duplicate"
+    : _assistantResolutionText(resolution, resolutionMessage);
   return String(html`
     <div class="assistant-proposal assistant-proposal-dedup ${resolution ? `resolved ${resolution}` : ""}">
       <div class="assistant-proposal-head">
@@ -700,10 +760,56 @@ function _assistantDedupProposalHtml(proposal, msgIndex, stepIndex, resolution, 
         : html`
           <div class="assistant-proposal-actions">
             <button type="button" class="link-btn" data-assistant-proposal="dismiss" data-msg="${msgIndex}" data-step="${stepIndex}">
-              ${uiIcon("user-non-approval", "ui-icon-gap")}Dismiss
+              ${uiIcon("user-non-approval", "ui-icon-gap")}Not a duplicate
             </button>
             <button type="button" class="check-btn" data-assistant-proposal="confirm" data-msg="${msgIndex}" data-step="${stepIndex}">
               ${uiIcon("human-approval", "ui-icon-gap")}Confirm hide
+            </button>
+          </div>
+        `}
+    </div>
+  `);
+}
+
+function _assistantNoteProposalHtml(proposal, msgIndex, stepIndex, resolution, resolutionMessage) {
+  const replacing = Boolean(proposal.previous_note);
+  const statusText = _assistantResolutionText(resolution, resolutionMessage);
+  return String(html`
+    <div class="assistant-proposal assistant-proposal-note ${resolution ? `resolved ${resolution}` : ""}">
+      <div class="assistant-proposal-head">
+        <span class="assistant-proposal-title">${uiIcon("edit", "ui-icon-gap")}${proposal.artist_name}</span>
+        <span class="tracked-pill">${replacing ? "REPLACE NOTE" : "NEW NOTE"}</span>
+      </div>
+      ${replacing
+        ? html`<div class="assistant-note-current">
+            <span class="assistant-note-label">Current</span>
+            <span class="assistant-note-text">${proposal.previous_note}</span>
+          </div>`
+        : ""}
+      <div class="assistant-note-proposed">
+        <span class="assistant-note-label">${replacing ? "New" : "Note"}</span>
+        ${resolution
+          ? html`<span class="assistant-note-text">${proposal.note}</span>`
+          : html`<input type="text" class="assistant-note-input"
+              data-assistant-note-input
+              data-msg="${msgIndex}"
+              data-step="${stepIndex}"
+              maxlength="200"
+              value="${proposal.note}"
+              aria-label="Note for ${proposal.artist_name}"
+              placeholder="Write a short identity note..."
+              autocomplete="off"
+              spellcheck="false">`}
+      </div>
+      ${resolution
+        ? html`<div class="assistant-proposal-status">${statusText}</div>`
+        : html`
+          <div class="assistant-proposal-actions">
+            <button type="button" class="link-btn" data-assistant-proposal="dismiss" data-msg="${msgIndex}" data-step="${stepIndex}">
+              ${uiIcon("user-non-approval", "ui-icon-gap")}Dismiss
+            </button>
+            <button type="button" class="check-btn" data-assistant-proposal="confirm" data-msg="${msgIndex}" data-step="${stepIndex}">
+              ${uiIcon("human-approval", "ui-icon-gap")}Save note
             </button>
           </div>
         `}
@@ -715,6 +821,9 @@ function _assistantProposalHtml(proposal, msgIndex, stepIndex, resolution, resol
   if (!proposal) return "";
   if (proposal.kind === "dedup_hide") {
     return _assistantDedupProposalHtml(proposal, msgIndex, stepIndex, resolution, resolutionMessage);
+  }
+  if (proposal.kind === "artist_note") {
+    return _assistantNoteProposalHtml(proposal, msgIndex, stepIndex, resolution, resolutionMessage);
   }
   const isLink = proposal.kind === "link_source";
   const title = isLink ? proposal.artist_name : proposal.name;
@@ -863,6 +972,81 @@ function _stopAssistantBusyTimer() {
   _assistantBusyStartedAt = 0;
 }
 
+// Footer meters, one schema for every harness:
+//   gauge  — last turn: model rounds (turns), tool steps, generation speed
+//   token  — session token total and prompt-cache hit rate
+//   ring   — context-window fill from the last round's prompt tokens
+// tok/s is completion tokens over the turn's model time. The cache-hit rate
+// is only shown when a server actually reports cached prompt tokens; many
+// local servers do not, and a fabricated 0% would be worse than "—%".
+function _formatCompactTokens(n) {
+  if (n >= 1000000) {
+    const v = (n / 1000000).toFixed(2).replace(/\.?0+$/, "");
+    return `${v} M`;
+  }
+  if (n >= 1000) {
+    const v = (n / 1000).toFixed(1).replace(/\.0$/, "");
+    return `${v}k`;
+  }
+  return `${n}`;
+}
+
+function _assistantContextRingMarkup(pct, label) {
+  const offset = (_ASSISTANT_CONTEXT_RING_CIRC * (1 - Math.min(100, Math.max(0, pct)) / 100)).toFixed(2);
+  return `<svg class="assistant-context-ring" viewBox="0 0 24 24" aria-hidden="true">`
+    + `<circle class="assistant-context-track" cx="12" cy="12" r="9"></circle>`
+    + `<circle class="assistant-context-fill" cx="12" cy="12" r="9" stroke-dasharray="${_ASSISTANT_CONTEXT_RING_CIRC}" stroke-dashoffset="${offset}"></circle></svg>`
+    + `<span class="assistant-meter-text">${label}</span>`;
+}
+
+function _updateAssistantUsageFooter() {
+  if (!_assistantGaugeEl || !_assistantTokenEl || !_assistantContextEl) return;
+  const usage = _assistantLastUsage;
+  if (!usage || typeof usage !== "object") {
+    _assistantGaugeEl.innerHTML = `${uiIcon("meter-gauge", "ui-icon-gap")}<span class="assistant-meter-text">— turns · — steps · — tok/s</span>`;
+    _assistantTokenEl.innerHTML = `${uiIcon("token-usage-storage", "ui-icon-gap")}<span class="assistant-meter-text">— tok · cache hit —%</span>`;
+    _assistantTokenEl.title = "Session token total";
+    _assistantContextEl.innerHTML = _assistantContextRingMarkup(0, "—%");
+    return;
+  }
+  const completion = Number(usage.completion_tokens) || 0;
+  const total = Number(usage.total_tokens) || 0;
+  const modelMs = Number(usage.model_time_ms) || 0;
+  const rounds = Number(usage.rounds) || 0;
+  const steps = Number(usage.steps) || 0;
+  const tokPerSec = modelMs > 0 && completion > 0
+    ? `${(completion / (modelMs / 1000)).toFixed(1)} tok/s`
+    : "— tok/s";
+  _assistantGaugeEl.innerHTML = `${uiIcon("meter-gauge", "ui-icon-gap")}<span class="assistant-meter-text">${rounds} turn${rounds === 1 ? "" : "s"} · ${steps} step${steps === 1 ? "" : "s"} · ${tokPerSec}</span>`;
+
+  if (!usage.reported && total === 0) {
+    _assistantTokenEl.innerHTML = `${uiIcon("token-usage-storage", "ui-icon-gap")}<span class="assistant-meter-text">no usage · cache hit —%</span>`;
+    _assistantTokenEl.title = "Server did not report token usage";
+  } else {
+    let cacheText = "—%";
+    let cacheTitle = "Session token total";
+    if (_assistantSessionUsage.cached_reported && _assistantSessionUsage.prompt_tokens > 0) {
+      cacheText = `${Math.round((_assistantSessionUsage.cached_tokens / _assistantSessionUsage.prompt_tokens) * 100)}%`;
+      cacheTitle = "Session token total · prompt-cache hit (cached prompt tokens / prompt tokens)";
+    } else {
+      cacheTitle = "Session token total · cache hit not reported by server";
+    }
+    _assistantTokenEl.innerHTML = `${uiIcon("token-usage-storage", "ui-icon-gap")}<span class="assistant-meter-text">${_formatCompactTokens(_assistantSessionUsage.total_tokens)} tok · cache hit ${cacheText}</span>`;
+    _assistantTokenEl.title = cacheTitle;
+  }
+
+  const windowSize = Number(_assistantStatus.contextWindow) || Number(usage.context_window) || _ASSISTANT_CONTEXT_WINDOW_DEFAULT;
+  const lastPrompt = Number(usage.last_prompt_tokens) || 0;
+  if (!usage.reported || lastPrompt <= 0) {
+    _assistantContextEl.innerHTML = _assistantContextRingMarkup(0, "—%");
+    _assistantContextEl.title = "Context window fill (last request vs configured window)";
+  } else {
+    const pct = Math.min(100, (lastPrompt / windowSize) * 100);
+    _assistantContextEl.innerHTML = _assistantContextRingMarkup(pct, `${Math.round(pct)}%`);
+    _assistantContextEl.title = `Context window fill: ${lastPrompt.toLocaleString("en-US")} / ${windowSize.toLocaleString("en-US")} tokens (${Math.round(pct)}%)`;
+  }
+}
+
 function _updateAssistantAvailability() {
   const configured = !!_assistantStatus.configured;
   _assistantSetupEl.classList.toggle("hidden", configured);
@@ -876,7 +1060,7 @@ function _updateAssistantAvailability() {
   );
   _assistantSendBtn.title = _assistantBusy ? "Stop" : "Send";
   _assistantInput.placeholder = configured
-    ? "Ask about your library…"
+    ? "Enter to send · Shift+Enter for a new line"
     : "Configure a model in Settings first";
   if (configured) {
     const suffix = _assistantStatus.noteBackfill ? " · AI note backfill on" : "";
@@ -886,6 +1070,7 @@ function _updateAssistantAvailability() {
     _assistantModelLabel.textContent = "Not configured";
     _assistantModelLabel.title = "";
   }
+  _updateAssistantUsageFooter();
 }
 
 async function loadAssistantStatus() {
@@ -896,9 +1081,10 @@ async function loadAssistantStatus() {
       model: data.model || "",
       baseUrl: data.base_url || "",
       noteBackfill: Boolean(data.note_backfill_enabled),
+      contextWindow: Number(data.context_window) || _ASSISTANT_CONTEXT_WINDOW_DEFAULT,
     };
   } catch {
-    _assistantStatus = { configured: false, model: "", baseUrl: "", noteBackfill: false };
+    _assistantStatus = { configured: false, model: "", baseUrl: "", noteBackfill: false, contextWindow: _ASSISTANT_CONTEXT_WINDOW_DEFAULT };
   }
   _updateAssistantAvailability();
 }
@@ -962,6 +1148,8 @@ function _assistantContextLine() {
         let label;
         if (proposal.kind === "link_source") {
           label = `${proposal.artist_name} ${proposal.label}`;
+        } else if (proposal.kind === "artist_note") {
+          label = `note for ${proposal.artist_name}`;
         } else if (proposal.kind === "dedup_hide") {
           label = `hide ${proposal.hide.source} "${proposal.hide.title}" keep ${proposal.keeper.source} "${proposal.keeper.title}" (${proposal.artist_name})`;
         } else {
@@ -970,7 +1158,7 @@ function _assistantContextLine() {
         const state = entry.resolution === "confirmed"
           ? "confirmed"
           : entry.resolution === "dismissed"
-            ? "dismissed"
+            ? (proposal.kind === "dedup_hide" ? "not_duplicate" : "dismissed")
             : "pending";
         cards.push({ label, state });
       } else if (entry.name === "propose_artist_link" && entry.arguments) {
@@ -979,11 +1167,14 @@ function _assistantContextLine() {
     }
   }
   if (!cards.length && !rejected.length) return "";
-  const byState = { pending: [], confirmed: [], dismissed: [] };
+  const byState = { pending: [], confirmed: [], dismissed: [], not_duplicate: [] };
   for (const card of cards) byState[card.state].push(card.label);
   const bits = [`Pending cards: ${byState.pending.join(", ") || "none"}`];
   if (byState.confirmed.length) bits.push(`Confirmed: ${byState.confirmed.join(", ")}`);
   if (byState.dismissed.length) bits.push(`Dismissed: ${byState.dismissed.join(", ")}`);
+  if (byState.not_duplicate.length) {
+    bits.push(`Not a duplicate (dismissed; never re-propose): ${byState.not_duplicate.join(", ")}`);
+  }
   if (rejected.length) bits.push(`Rejected candidates: ${[...new Set(rejected)].join(", ")}`);
   // Data only: the system prompt already explains how to use this state.
   return `[${bits.join(". ")}.]`.slice(0, 2000);
@@ -1096,6 +1287,9 @@ async function sendAssistantMessage() {
           duration_ms: Number(event.duration_ms) || 0,
           result: typeof event.result === "string" ? event.result.slice(0, 2000) : "",
         };
+        if (event.proposal && typeof event.proposal === "object") {
+          entry.proposal = event.proposal;
+        }
         const last = _assistantLiveTrace[_assistantLiveTrace.length - 1];
         if (last && last.name === entry.name && last.name !== "thinking") {
           _assistantLiveTrace[_assistantLiveTrace.length - 1] = entry;
@@ -1109,6 +1303,19 @@ async function sendAssistantMessage() {
       throw new Error((data && data.message) || "Assistant request failed");
     }
     const toolsUsed = Array.isArray(data.tools_used) ? data.tools_used : [];
+    if (data.usage && typeof data.usage === "object") {
+      _assistantLastUsage = data.usage;
+      _assistantSessionUsage.prompt_tokens += Number(data.usage.prompt_tokens) || 0;
+      _assistantSessionUsage.completion_tokens += Number(data.usage.completion_tokens) || 0;
+      _assistantSessionUsage.total_tokens += Number(data.usage.total_tokens) || 0;
+      _assistantSessionUsage.rounds += Number(data.usage.rounds) || 0;
+      _assistantSessionUsage.steps += Number(data.usage.steps) || 0;
+      _assistantSessionUsage.tool_cache_hits += Number(data.usage.tool_cache_hits) || 0;
+      _assistantSessionUsage.cached_tokens += Number(data.usage.cached_tokens) || 0;
+      if (data.usage.cached_reported) _assistantSessionUsage.cached_reported = true;
+      _saveAssistantUsage();
+      _updateAssistantUsageFooter();
+    }
     _assistantMessages.push({
       role: "assistant",
       content: data.reply || "",
@@ -1130,6 +1337,12 @@ async function sendAssistantMessage() {
     }
     if (toolsUsed.some(t => t === "run_ai_dedup" || t === "get_ai_dedup_status" || t === "list_dedup_suggestions")) {
       if (typeof loadAiDedupSuggestions === "function") loadAiDedupSuggestions();
+    }
+    if (toolsUsed.includes("run_regular_dedup")) {
+      if (typeof loadReleases === "function") loadReleases();
+      if (typeof loadArtists === "function") loadArtists().catch(() => {});
+      if (typeof _refreshArtistsCache === "function") _refreshArtistsCache();
+      if (typeof updateUnseenBadge === "function") updateUnseenBadge();
     }
   } catch (err) {
     if (err && err.name === "AbortError") {
@@ -1182,6 +1395,16 @@ async function _executeAssistantProposal(proposal) {
     if (data.status === "already_exists") return "Already linked ✓";
     const imported = data.releases_imported;
     return `Linked ${proposal.label}${typeof imported === "number" ? ` · ${imported} release(s) imported` : ""} ✓`;
+  }
+  if (proposal.kind === "artist_note") {
+    const data = await api(`/api/artists/${proposal.artist_id}/disambiguation`, {
+      method: "POST",
+      allowError: true,
+      json: { disambiguation: proposal.note },
+    });
+    if (!data) throw new Error("No response from the server");
+    if (data.status !== "ok") throw new Error(data.message || "Could not save note");
+    return `${proposal.previous_note ? "Updated" : "Saved"} note for ${proposal.artist_name} ✓`;
   }
   if (proposal.kind === "add_artist") {
     let created = null;
@@ -1247,9 +1470,15 @@ async function _undoAssistantDedupProposal(entry) {
   entry.resolutionMessage = "";
   _saveAssistantMessages();
   _renderAssistantMessages({ preserveScroll: true });
+  const hide = proposal.hide || {};
+  const keeper = proposal.keeper || {};
   const payload = proposal.suggestion_id
     ? { suggestion_id: proposal.suggestion_id }
-    : { release_id: (proposal.hide || {}).release_id };
+    : {
+        release_a_id: proposal.release_a_id || hide.release_id,
+        release_b_id: proposal.release_b_id || keeper.release_id,
+        release_id: hide.release_id,
+      };
   let message = "";
   try {
     const data = await api("/api/dedup-proposals/undo", {
@@ -1281,6 +1510,43 @@ async function _undoAssistantDedupProposal(entry) {
   showToast(message);
 }
 
+// Older chat history recorded "Not a duplicate" only in localStorage. Persist
+// those dismissals once so heuristic candidate and AI dedup runs skip them
+// too, instead of re-suggesting pairs the user already rejected.
+async function _persistDismissedDedupCards() {
+  let changed = false;
+  for (const msg of _assistantMessages) {
+    if (!msg || msg.role !== "assistant" || !Array.isArray(msg.trace)) continue;
+    for (const entry of msg.trace) {
+      if (!entry || entry.proposal?.kind !== "dedup_hide") continue;
+      if (entry.resolution !== "dismissed" || entry.notDuplicatePersisted) continue;
+      const proposal = entry.proposal;
+      const hide = proposal.hide || {};
+      const keeper = proposal.keeper || {};
+      const payload = proposal.suggestion_id
+        ? { suggestion_id: proposal.suggestion_id }
+        : {
+            release_a_id: proposal.release_a_id || hide.release_id,
+            release_b_id: proposal.release_b_id || keeper.release_id,
+          };
+      try {
+        const data = await api("/api/dedup-proposals/dismiss", {
+          method: "POST",
+          allowError: true,
+          json: payload,
+        });
+        if (!data || data.status !== "ok") continue;
+        entry.notDuplicatePersisted = true;
+        entry.resolutionMessage = data.label || data.status_label || "Not a duplicate";
+        changed = true;
+      } catch {
+        /* Retry on the next load; the card stays marked locally. */
+      }
+    }
+  }
+  if (changed) _saveAssistantMessages();
+}
+
 async function _resolveAssistantProposal(msgIndex, stepIndex, decision) {
   const msg = _assistantMessages[msgIndex];
   const entry = msg && Array.isArray(msg.trace) ? msg.trace[stepIndex] : null;
@@ -1291,19 +1557,53 @@ async function _resolveAssistantProposal(msgIndex, stepIndex, decision) {
   }
   if (entry.resolution) return;
   if (decision === "dismiss") {
+    if (entry.proposal.kind === "dedup_hide") {
+      // Persist "Not a duplicate" for both stored AI suggestions and
+      // heuristic candidate cards so future candidate/AI runs skip the pair.
+      entry.resolution = "pending";
+      _renderAssistantMessages({ preserveScroll: true });
+      let message = "";
+      try {
+        const proposal = entry.proposal;
+        const hide = proposal.hide || {};
+        const keeper = proposal.keeper || {};
+        const payload = proposal.suggestion_id
+          ? { suggestion_id: proposal.suggestion_id }
+          : {
+              release_a_id: proposal.release_a_id || hide.release_id,
+              release_b_id: proposal.release_b_id || keeper.release_id,
+            };
+        const data = await api("/api/dedup-proposals/dismiss", {
+          method: "POST",
+          allowError: true,
+          json: payload,
+        });
+        if (!data) throw new Error("No response from the server");
+        if (data.status !== "ok") throw new Error(data.message || "Could not dismiss pair");
+        entry.resolution = "dismissed";
+        entry.resolutionMessage = data.label || data.status_label || "Not a duplicate";
+        entry.notDuplicatePersisted = true;
+        message = "Marked as Not a duplicate";
+      } catch (err) {
+        entry.resolution = "failed";
+        entry.resolutionMessage = String((err && err.message) || "Could not dismiss pair")
+          .slice(0, 200);
+        message = entry.resolutionMessage;
+      }
+      _saveAssistantMessages();
+      _renderAssistantMessages({ preserveScroll: true });
+      if (typeof loadAiDedupSuggestions === "function") loadAiDedupSuggestions();
+      if (entry.resolution === "dismissed") {
+        if (typeof showToast === "function") showToast(message);
+      } else if (typeof showToast === "function") {
+        showToast(entry.resolutionMessage || "Could not dismiss pair");
+      }
+      return;
+    }
     entry.resolution = "dismissed";
     entry.resolutionMessage = "";
     _saveAssistantMessages();
     _renderAssistantMessages({ preserveScroll: true });
-    if (entry.proposal.kind === "dedup_hide" && entry.proposal.suggestion_id) {
-      try {
-        await api(`/api/dedup-suggestions/${entry.proposal.suggestion_id}/dismiss`, {
-          method: "POST",
-          allowError: true,
-        });
-      } catch { /* the card is already dismissed locally */ }
-      if (typeof loadAiDedupSuggestions === "function") loadAiDedupSuggestions();
-    }
     return;
   }
   entry.resolution = "pending";
@@ -1393,6 +1693,11 @@ async function testAssistantConnection() {
   const model = (document.getElementById("setting-llm-model").value || "").trim();
   const apiKey = (document.getElementById("setting-llm-api-key").value || "").trim();
   const timeout = normalizeLlmTimeout(document.getElementById("setting-llm-timeout").value);
+  const maxTokens = typeof normalizeLlmMaxTokens === "function"
+    ? normalizeLlmMaxTokens(document.getElementById("setting-llm-max-tokens").value)
+    : undefined;
+  const maxTokensToggle = document.getElementById("setting-llm-max-tokens-enabled");
+  const maxTokensEnabled = maxTokensToggle ? maxTokensToggle.checked : true;
   if (!baseUrl || !model) {
     statusEl.textContent = "Enter a Base URL and Model first";
     statusEl.className = "settings-status error";
@@ -1402,7 +1707,13 @@ async function testAssistantConnection() {
   statusEl.className = "settings-status";
   if (btn) btn.disabled = true;
   try {
-    const payload = { base_url: baseUrl, model, timeout };
+    const payload = {
+      base_url: baseUrl,
+      model,
+      timeout,
+      max_tokens_enabled: maxTokensEnabled,
+    };
+    if (maxTokens != null) payload.max_tokens = maxTokens;
     if (apiKey) payload.api_key = apiKey;
     const data = await api("/api/assistant/test", {
       method: "POST",
@@ -1434,6 +1745,33 @@ _assistantMessagesEl.addEventListener("scroll", () => {
 }, { passive: true });
 window.addEventListener("resize", _updateAssistantJumpLatest);
 document.getElementById("assistant-export-btn").addEventListener("click", exportAssistantChat);
+function _assistantSyncNoteDraft(input, { save = false } = {}) {
+  const msgIndex = parseInt(input.dataset.msg, 10);
+  const stepIndex = parseInt(input.dataset.step, 10);
+  if (!Number.isFinite(msgIndex) || !Number.isFinite(stepIndex)) return;
+  const entry = _assistantMessages[msgIndex] && Array.isArray(_assistantMessages[msgIndex].trace)
+    ? _assistantMessages[msgIndex].trace[stepIndex]
+    : null;
+  if (!entry || !entry.proposal || entry.proposal.kind !== "artist_note") return;
+  entry.proposal.note = String(input.value || "").slice(0, 200);
+  if (save) _saveAssistantMessages();
+}
+_assistantMessagesEl.addEventListener("input", e => {
+  const input = e.target instanceof Element ? e.target.closest("[data-assistant-note-input]") : null;
+  if (input) _assistantSyncNoteDraft(input);
+});
+_assistantMessagesEl.addEventListener("change", e => {
+  const input = e.target instanceof Element ? e.target.closest("[data-assistant-note-input]") : null;
+  if (input) _assistantSyncNoteDraft(input, { save: true });
+});
+_assistantMessagesEl.addEventListener("keydown", e => {
+  const input = e.target instanceof Element ? e.target.closest("[data-assistant-note-input]") : null;
+  if (!input || e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault();
+  const card = input.closest(".assistant-proposal");
+  const confirmBtn = card && card.querySelector('[data-assistant-proposal="confirm"]');
+  if (confirmBtn) confirmBtn.click();
+});
 _assistantMessagesEl.addEventListener("click", e => {
   const jump = e.target.closest("[data-assistant-view-release]");
   if (jump) {
@@ -1460,6 +1798,30 @@ _assistantMessagesEl.addEventListener("click", e => {
   const action = btn.dataset.assistantProposal;
   const decision = action === "confirm" ? "confirm"
     : action === "undo" ? "undo" : "dismiss";
+  if (decision === "confirm") {
+    const card = btn.closest(".assistant-proposal");
+    const noteInput = card ? card.querySelector("[data-assistant-note-input]") : null;
+    if (noteInput) {
+      const value = String(noteInput.value || "").replace(/\s+/g, " ").trim().slice(0, 200);
+      if (!value) {
+        showToast("Enter a note first");
+        noteInput.focus();
+        return;
+      }
+      const entry = _assistantMessages[msgIndex] && Array.isArray(_assistantMessages[msgIndex].trace)
+        ? _assistantMessages[msgIndex].trace[stepIndex]
+        : null;
+      if (entry && entry.proposal && entry.proposal.kind === "artist_note") {
+        if (entry.proposal.previous_note && value === String(entry.proposal.previous_note).trim()) {
+          showToast("That is already the current note");
+          noteInput.focus();
+          return;
+        }
+        entry.proposal.note = value;
+        _saveAssistantMessages();
+      }
+    }
+  }
   _resolveAssistantProposal(msgIndex, stepIndex, decision);
 });
 // Remember which trace rows are open so re-renders (streaming events,
@@ -1492,3 +1854,4 @@ _assistantMessages = _loadAssistantMessages();
 _renderAssistantMessages();
 _updateAssistantAvailability();
 loadAssistantStatus();
+_persistDismissedDedupCards();

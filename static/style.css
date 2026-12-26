@@ -428,6 +428,8 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .ui-icon-link-off-horizontal { -webkit-mask-image: url("/static/assets/link-off-horizontal.svg"); mask-image: url("/static/assets/link-off-horizontal.svg"); }
 .ui-icon-log { -webkit-mask-image: url("/static/assets/log.svg"); mask-image: url("/static/assets/log.svg"); }
 .ui-icon-memory-search { -webkit-mask-image: url("/static/assets/memory-search.svg"); mask-image: url("/static/assets/memory-search.svg"); }
+.ui-icon-meter-gauge { -webkit-mask-image: url("/static/assets/meter-gauge.svg"); mask-image: url("/static/assets/meter-gauge.svg"); }
+.ui-icon-token-usage-storage { -webkit-mask-image: url("/static/assets/token-usage-storage.svg"); mask-image: url("/static/assets/token-usage-storage.svg"); }
 .ui-icon-open { -webkit-mask-image: url("/static/assets/open.svg"); mask-image: url("/static/assets/open.svg"); }
 .ui-icon-plus { -webkit-mask-image: url("/static/assets/plus.svg"); mask-image: url("/static/assets/plus.svg"); }
 .ui-icon-remove { -webkit-mask-image: url("/static/assets/remove.svg"); mask-image: url("/static/assets/remove.svg"); }
@@ -1319,6 +1321,18 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
     margin: 0.3rem 0 0;
 }
 
+.settings-inline-check {
+    display: inline-flex;
+    margin-top: 0.45rem;
+    white-space: normal;
+    font-weight: 500;
+}
+
+.settings-number:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 /* AI Assistant Panel */
 .assistant-panel {
     position: fixed;
@@ -1684,6 +1698,60 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
 .assistant-proposal.resolved.failed .assistant-proposal-status { color: var(--danger-bright); }
 .assistant-proposal-title .ui-icon { color: var(--text-muted); }
 
+/* Artist-note proposal card */
+.assistant-proposal-note .assistant-note-current,
+.assistant-proposal-note .assistant-note-proposed {
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    margin-top: 0.45rem;
+    padding: 0.4rem 0.5rem;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+}
+.assistant-proposal-note .assistant-note-current {
+    border-color: var(--border-danger);
+    background: var(--surface-danger);
+}
+.assistant-proposal-note .assistant-note-proposed {
+    border-color: var(--border-warm);
+    background: var(--surface-raised);
+}
+.assistant-proposal-note .assistant-note-label {
+    flex: 0 0 auto;
+    color: var(--text-muted);
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+.assistant-proposal-note .assistant-note-text {
+    min-width: 0;
+    color: var(--text-strong);
+    overflow-wrap: anywhere;
+}
+.assistant-proposal-note .assistant-note-input {
+    flex: 1 1 12rem;
+    min-width: 0;
+    width: 100%;
+    padding: 0.32rem 0.45rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    background: var(--bg);
+    color: var(--text-strong);
+    font: inherit;
+    font-size: 0.8rem;
+}
+.assistant-proposal-note .assistant-note-input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--text-link);
+}
+.assistant-proposal-note .assistant-note-input::placeholder {
+    color: var(--text-faint);
+}
+
 /* Duplicate-hide proposal card (same card language as link/add-artist) */
 .assistant-proposal-dedup .assistant-dedup-pair {
     display: flex;
@@ -1807,8 +1875,6 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
 }
 .assistant-dedup-row.hide .assistant-dedup-title {
     color: var(--text-soft);
-    text-decoration: line-through;
-    text-decoration-color: var(--border-danger);
 }
 .assistant-dedup-matched {
     display: inline-flex;
@@ -1867,7 +1933,9 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
 .assistant-form {
     display: flex;
     gap: 0.5rem;
-    align-items: flex-end;
+    /* The send button is a fixed circle, vertically centred against the
+       (taller) two-line input rather than stretched to its height. */
+    align-items: center;
     padding: 0.75rem 1rem 0.4rem;
     border-top: 1px solid rgba(var(--overlay-rgb), 0.08);
     background: var(--surface-dim);
@@ -1875,6 +1943,8 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
 .assistant-input {
     flex: 1;
     resize: none;
+    /* Two lines of text + padding. */
+    height: calc(2 * 1.45 * 0.87rem + 1.1rem + 2px);
     min-height: 2.6rem;
     max-height: 140px;
     background: var(--bg);
@@ -1920,10 +1990,47 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
     border-color: var(--border-danger);
 }
 .assistant-footnote {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
     padding: 0 1rem 0.65rem;
     font-size: 0.7rem;
     color: var(--text-faint);
     background: var(--surface-dim);
+}
+.assistant-meter {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.assistant-meter .ui-icon {
+    width: 1.05em;
+    height: 1.05em;
+    color: var(--text-muted);
+}
+.assistant-meter-context {
+    margin-left: auto;
+    flex: none;
+}
+.assistant-context-ring {
+    width: 1.15rem;
+    height: 1.15rem;
+    flex: none;
+    transform: rotate(-90deg);
+}
+.assistant-context-track {
+    fill: none;
+    stroke: var(--border-strong);
+    stroke-width: 2.5;
+}
+.assistant-context-fill {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 0.3s ease;
 }
 
 /* Title ignore rules: stacked cards */

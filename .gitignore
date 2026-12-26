@@ -16,6 +16,7 @@ verify_dedup_fallback.py
 *.db-journal
 *.sqlite
 *.sqlite3
+assistant-export/
 
 # OS junk
 Thumbs.db

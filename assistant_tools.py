@@ -5,7 +5,8 @@ function over the existing service layer, with a JSON schema for the model and
 a permission level (``read`` for queries, ``action`` for starting safe
 background jobs, ``confirm`` for proposals that only the user can approve in
 the UI). Mutating tools that edit or delete user data are deliberately not
-exposed here; note fill and release checks keep their existing guards.
+exposed here; note changes, links, artist adds and duplicate hides are only
+proposal cards, and note fill/release checks keep their existing guards.
 
 Action tools are registered by ``app.py`` at startup via
 :func:`register_action_handlers` so this module stays decoupled from the
@@ -27,6 +28,7 @@ import cache
 import dedup_ai
 import musicbrainz
 import soundcloud
+import artist_notes
 
 logger = logging.getLogger("music-release-tracker.assistant_tools")
 
@@ -49,6 +51,12 @@ _MBID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_NOTE_MAX_LEN = 200
+_NOTE_SUGGESTED_MAX_LEN = artist_notes.NOTE_SUGGESTED_MAX_LEN
+_NOTE_BAD_RE = re.compile(
+    r"(?:https?://|www\.)\S+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b",
+    re.I,
+)
 MAX_TOOL_RESULT_CHARS = 16000
 DEFAULT_WEB_RESULTS = websearch.DEFAULT_RESULTS
 MAX_WEB_RESULTS = websearch.MAX_RESULTS
@@ -288,6 +296,10 @@ def tool_get_library_overview() -> dict:
     archived = sum(1 for a in artists if a.get("archived"))
     favorites = sum(1 for a in artists if a.get("favorite"))
     missing_notes = len(db.get_artists_missing_note())
+    weak_notes = sum(
+        1 for a in artists
+        if artist_notes.weak_note_reason(a.get("disambiguation") or "")
+    )
     enabled_sources = []
     if settings.get("source_musicbrainz", "1") == "1":
         enabled_sources.append("musicbrainz")
@@ -305,6 +317,7 @@ def tool_get_library_overview() -> dict:
             "archived": archived,
             "favorites": favorites,
             "missing_notes": missing_notes,
+            "weak_notes": weak_notes,
         },
         "releases": {
             "visible": visible,
@@ -325,6 +338,7 @@ def tool_list_artists(
     include_archived: bool = False,
     favorites_only: bool = False,
     missing_note_only: bool = False,
+    weak_note_only: bool = False,
     limit: int = 50,
     offset: int = 0,
 ) -> dict:
@@ -332,10 +346,11 @@ def tool_list_artists(
     include_archived = _parse_bool(include_archived, False)
     favorites_only = _parse_bool(favorites_only, False)
     missing_note_only = _parse_bool(missing_note_only, False)
+    weak_note_only = _parse_bool(weak_note_only, False)
     capped = _parse_int(limit, "limit", default=50, minimum=1, maximum=100)
     start = _parse_int(offset, "offset", default=0, minimum=0)
 
-    matches: list[dict] = []
+    matches: list[tuple[dict, str]] = []
     for artist in db.get_all_artists():
         if not include_archived and artist.get("archived"):
             continue
@@ -344,24 +359,35 @@ def tool_list_artists(
         note = (artist.get("disambiguation") or "").strip()
         if missing_note_only and (note or (artist.get("note_source") or "").strip()):
             continue
+        weak_reason = artist_notes.weak_note_reason(note)
+        if weak_note_only and not weak_reason:
+            continue
         if needle:
             haystack = f"{artist.get('name', '')} {note}".casefold()
             if needle not in haystack:
                 continue
-        matches.append(artist)
+        matches.append((artist, weak_reason))
 
     total = len(matches)
     rows = []
-    for artist in matches[start:start + capped]:
-        rows.append({
+    for artist, weak_reason in matches[start:start + capped]:
+        note = (artist.get("disambiguation") or "").strip()
+        row = {
             "id": artist["id"],
             "name": artist.get("name") or "",
-            "note": (artist.get("disambiguation") or "").strip(),
+            "note": note,
             "note_source": artist.get("note_source") or "",
             "favorite": bool(artist.get("favorite")),
             "archived": bool(artist.get("archived")),
             "sources": _artist_sources(artist),
-        })
+        }
+        if weak_reason:
+            row["note_length"] = len(note)
+            row["weak_note_reason"] = weak_reason
+            row["weak_note_label"] = artist_notes.NOTE_WEAK_LABELS.get(
+                weak_reason, weak_reason
+            )
+        rows.append(row)
     end = start + len(rows)
     return {
         "total_matching": total,
@@ -387,10 +413,12 @@ def tool_get_artist(artist_id: int) -> dict:
         return {"error": f"Artist {aid} was not found"}
     visible = db.count_releases(artist_id=aid)
     total = db.count_releases(artist_id=aid, include_hidden=True)
-    return {
+    note = (artist.get("disambiguation") or "").strip()
+    weak_reason = artist_notes.weak_note_reason(note)
+    payload = {
         "id": artist["id"],
         "name": artist.get("name") or "",
-        "note": (artist.get("disambiguation") or "").strip(),
+        "note": note,
         "note_source": artist.get("note_source") or "",
         "favorite": bool(artist.get("favorite")),
         "archived": bool(artist.get("archived")),
@@ -402,6 +430,12 @@ def tool_get_artist(artist_id: int) -> dict:
             "total": total,
         },
     }
+    if weak_reason:
+        payload["weak_note_reason"] = weak_reason
+        payload["weak_note_label"] = artist_notes.NOTE_WEAK_LABELS.get(
+            weak_reason, weak_reason
+        )
+    return payload
 
 
 def tool_list_releases(
@@ -588,12 +622,17 @@ def _dedup_proposal_release(row: dict) -> dict:
     return payload
 
 
-def tool_find_dedup_candidates(limit: int = 10) -> dict:
+_MAX_CANDIDATES_PER_PAGE = 25
+
+
+def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
     """Return heuristic duplicate pairs among currently visible releases."""
-    capped = _parse_int(limit, "limit", default=10, minimum=1, maximum=25)
-    pairs, stats = dedup_ai.generate_candidate_pairs()
-    total = int(stats.get("candidates") or len(pairs))
-    selected = pairs[:capped]
+    requested = _parse_int(limit, "limit", default=10, minimum=1)
+    capped = min(int(requested), _MAX_CANDIDATES_PER_PAGE)
+    start = _parse_int(offset, "offset", default=0, minimum=0)
+    pairs, stats = dedup_ai.generate_candidate_pairs(include_all=True)
+    total = len(pairs)
+    selected = pairs[start:start + capped]
     candidates = [
         {
             "artist_id": pair["artist_id"],
@@ -604,18 +643,35 @@ def tool_find_dedup_candidates(limit: int = 10) -> dict:
         }
         for pair in selected
     ]
+    consumed = start + len(candidates)
+    has_more = consumed < total
+    next_offset = consumed if has_more else None
+    note = (
+        "Heuristic candidate pairs among visible releases only. These are "
+        "not AI verdicts and nothing is hidden. Pairs whose titles describe "
+        "distinct versions — different remixers, remix vs original, "
+        "mismatched part/volume numbers, or differing version cuts "
+        "(extended, radio edit, acoustic, ...) — are already filtered out. "
+        "Pairs that already have an AI dedup suggestion or a persisted "
+        "decision (dismissed as Not a duplicate or confirmed) are skipped. "
+        "At most "
+        f"{_MAX_CANDIDATES_PER_PAGE} pairs are returned per call; use "
+        "offset=next_offset when has_more=true to page through the rest. For "
+        "each pair you judge plausible, call propose_dedup_hide with "
+        "release_a_id and release_b_id to show a confirmation card in the "
+        "chat."
+    )
+    if requested > capped:
+        note += f" Requested limit {requested} was capped at {capped}."
     return {
         "artists_scanned": int(stats.get("artists") or 0),
         "total_candidates": total,
+        "offset": start,
         "returned": len(candidates),
-        "truncated": total > len(candidates),
-        "note": (
-            "Heuristic candidate pairs among visible releases only. These are "
-            "not AI verdicts and nothing is hidden. Pairs that already have any "
-            "AI dedup suggestion are skipped. For each pair you judge plausible, "
-            "call propose_dedup_hide with release_a_id and release_b_id to show "
-            "a confirmation card in the chat."
-        ),
+        "has_more": has_more,
+        "next_offset": next_offset,
+        "truncated": has_more,
+        "note": note,
         "candidates": candidates,
     }
 
@@ -642,8 +698,10 @@ def tool_list_dedup_suggestions(status: str = "pending", limit: int = 50) -> dic
     }
     counts["all"] = db.count_dedup_suggestions()
     settings = db.get_all_settings()
-    suggestions = [
-        {
+    suggestions = []
+    for row in rows[:capped]:
+        row_status = row.get("status") or ""
+        suggestions.append({
             "id": row["id"],
             "artist_id": row["artist_id"],
             "artist": row.get("artist_name") or "",
@@ -663,23 +721,27 @@ def tool_list_dedup_suggestions(status: str = "pending", limit: int = 50) -> dic
             },
             "confidence": round(float(row.get("confidence") or 0), 3),
             "reason": row.get("reason") or "",
-            "status": row.get("status") or "",
+            "status": row_status,
+            "status_label": db.dedup_suggestion_status_label(row_status),
+            "not_duplicate": row_status == db.DEDUP_SUGGESTION_DISMISSED,
             "created_at": row.get("created_at") or "",
             "decided_at": row.get("decided_at") or "",
-        }
-        for row in rows[:capped]
-    ]
+        })
+    counts["not_duplicate"] = counts[db.DEDUP_SUGGESTION_DISMISSED]
     return {
         "ai_enabled": settings.get("llm_dedup_suggestions") == "1",
         "status_filter": status,
         "counts": counts,
+        "dismissed_label": db.DEDUP_DISMISSED_LABEL,
         "total_matching": len(rows),
         "returned": len(suggestions),
         "truncated": len(rows) > len(suggestions),
         "suggestions": suggestions,
         "note": (
-            "Read-only list. To turn a pending suggestion into a chat "
-            "confirmation card, call propose_dedup_hide with its suggestion_id."
+            "Read-only list. Dismissed suggestions have status_label "
+            f"'{db.DEDUP_DISMISSED_LABEL}' and must not be proposed again. To "
+            "turn a pending suggestion into a chat confirmation card, call "
+            "propose_dedup_hide with its suggestion_id."
         ),
     }
 
@@ -708,6 +770,15 @@ def tool_propose_dedup_hide(
         if suggestion is None:
             return {"proposal": None,
                     "message": f"Suggestion {sid} was not found."}
+        if suggestion["status"] == db.DEDUP_SUGGESTION_DISMISSED:
+            return {
+                "proposal": None,
+                "message": (
+                    f"That suggestion is marked '{db.DEDUP_DISMISSED_LABEL}' "
+                    "and will not be proposed again. Undo the dismissal first "
+                    "if you really want to revisit it."
+                ),
+            }
         if suggestion["status"] != db.DEDUP_SUGGESTION_PENDING:
             return {"proposal": None,
                     "message": "That suggestion is no longer pending."}
@@ -737,6 +808,25 @@ def tool_propose_dedup_hide(
         return {"proposal": None,
                 "message": "That artist is archived; unarchive it first."}
 
+    if row_a.get("artist_id") == row_b.get("artist_id"):
+        decision = db.get_dedup_pair_decision(
+            row_a["artist_id"], a_id, b_id
+        )
+        if decision and decision.get("decision") == db.DEDUP_PAIR_DECISION_NOT_DUPLICATE:
+            return {
+                "proposal": None,
+                "message": (
+                    f"These releases are marked '{db.DEDUP_DISMISSED_LABEL}' "
+                    "and will not be suggested again. Undo that decision first "
+                    "if you really want to revisit it."
+                ),
+            }
+        if decision and decision.get("decision") == db.DEDUP_PAIR_DECISION_CONFIRMED:
+            return {
+                "proposal": None,
+                "message": "That duplicate pair was already confirmed.",
+            }
+
     direction = dedup_ai.choose_direction(row_a, row_b)
     if direction is None:
         return {
@@ -752,8 +842,9 @@ def tool_propose_dedup_hide(
             "proposal": None,
             "message": (
                 "This pair is no longer a valid visible duplicate pair "
-                "(same artist, compatible type, similar title/date, neither "
-                "hidden or restored), so I am not proposing it."
+                "(same artist, compatible type, similar title/date, matching "
+                "remix/version/part identity, neither hidden or restored), "
+                "so I am not proposing it."
             ),
         }
 
@@ -1124,6 +1215,65 @@ async def tool_propose_artist_link(artist_id, source, identifier, artist_name=""
     }
 
 
+def tool_propose_artist_note(artist_id, artist_name, note) -> dict:
+    """Propose writing one tracked artist's note via a confirmation card.
+
+    Does NOT save anything. Only the user's Save note click performs the
+    write (as a manual note, so automatic backfill never overwrites it).
+    """
+    aid = _parse_id(artist_id, "artist_id")
+    if aid is None:
+        raise ValueError("artist_id is required")
+    artist = db.get_artist_by_id(aid)
+    if not artist:
+        raise ValueError(f"Artist {aid} was not found")
+    claimed = str(artist_name or "").strip()
+    if not claimed:
+        raise ValueError("artist_name is required - copy it from list_artists")
+    if _norm_name(claimed) != _norm_name(artist.get("name") or ""):
+        raise ValueError(
+            f"artist_id {aid} is '{artist.get('name') or ''}', not '{claimed}' - "
+            "re-check the ID with list_artists"
+        )
+    raw = re.sub(r"[\x00-\x1f\x7f]+", " ", str(note or ""))
+    text = re.sub(r"\s+", " ", raw).strip().rstrip(" .;,")
+    if not text:
+        raise ValueError("note is required")
+    if len(text) > _NOTE_SUGGESTED_MAX_LEN:
+        raise ValueError(
+            f"note must be at most {_NOTE_SUGGESTED_MAX_LEN} characters; "
+            "keep it to one compact identity phrase (typically 20-60 chars)"
+        )
+    if _NOTE_BAD_RE.search(text):
+        raise ValueError(
+            "note must be a short plain-text identity note without URLs, "
+            "email addresses or contact details"
+        )
+    current = (artist.get("disambiguation") or "").strip()
+    if text == current:
+        return {
+            "proposal": None,
+            "message": "That artist already has that note.",
+        }
+    return {
+        "requires_confirmation": True,
+        "proposal": {
+            "kind": "artist_note",
+            "artist_id": artist["id"],
+            "artist_name": artist.get("name") or "",
+            "note": text,
+            "previous_note": current[:_NOTE_MAX_LEN],
+            "previous_source": artist.get("note_source") or "",
+        },
+        "message": (
+            "A note confirmation card is now shown in the chat. The user can "
+            "edit the text in the card before saving. Nothing is saved until "
+            "the user clicks Save note. Tell the user the proposed note and "
+            "that they must confirm it there; never claim it is already saved."
+        ),
+    }
+
+
 async def _soundcloud_add_issue(name: str, mbid: str, permalink: str) -> str:
     """Return a refusal message when a new artist's SoundCloud link looks unrelated."""
     mbid = (mbid or "").strip()
@@ -1311,14 +1461,19 @@ async def tool_get_ai_dedup_status(wait_seconds=0) -> dict:
     return await _invoke_action("ai_dedup_status", wait_seconds=wait)
 
 
+async def tool_run_regular_dedup() -> dict:
+    return await _invoke_action("run_regular_dedup")
+
+
 _TOOLS = (
     {
         "name": "get_library_overview",
         "description": (
             "Get a compact overview of the tracked library: artist counts "
-            "(total/active/archived/favorites/missing notes), release counts "
-            "(visible/hidden/total/unseen), enabled sources and today's date. "
-            "Call this first when the user asks broad questions about their library."
+            "(total/active/archived/favorites/missing notes/weak notes), release "
+            "counts (visible/hidden/total/unseen), enabled sources and today's "
+            "date. Call this first when the user asks broad questions about "
+            "their library."
         ),
         "permission": "read",
         "input_schema": {"type": "object", "properties": {}},
@@ -1328,11 +1483,15 @@ _TOOLS = (
         "name": "list_artists",
         "description": (
             "Find tracked artists by name or note text, optionally filtering to "
-            "favorites, archived or artists with a missing note. Returns IDs for "
-            "use with other tools, plus total_matching, has_more and "
-            "next_offset. Page with limit (max 100) + offset - for a 'next "
-            "batch', pass the previous next_offset instead of listing the first "
-            "page again."
+            "favorites, archived, artists with a missing note, or artists with "
+            "a weak/low-value note (blank, very short, only a country or "
+            "nationality, only a genre or generic role, or over 80 characters). "
+            "Flagged rows include weak_note_reason and weak_note_label; use "
+            "weak_note_only=true when asked to review or improve weak notes. "
+            "Returns IDs for use with other tools, plus total_matching, "
+            "has_more and next_offset. Page with limit (max 100) + offset - "
+            "for a 'next batch', pass the previous next_offset instead of "
+            "listing the first page again."
         ),
         "permission": "read",
         "input_schema": {
@@ -1342,6 +1501,7 @@ _TOOLS = (
                 "include_archived": {"type": "boolean", "description": "Include archived artists (default false)."},
                 "favorites_only": {"type": "boolean", "description": "Only favorites (default false)."},
                 "missing_note_only": {"type": "boolean", "description": "Only artists with a blank, never-auto-filled note (default false)."},
+                "weak_note_only": {"type": "boolean", "description": "Only artists whose note looks weak/too short/unhelpful (default false)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum artists to return (default 50)."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Artists to skip for paging (default 0)."},
             },
@@ -1426,8 +1586,12 @@ _TOOLS = (
             "using the app's deterministic dedup heuristics (same active artist, "
             "similar normalized titles, compatible release types, dates within "
             "7 days). Does NOT call the model and hides nothing; pairs that "
-            "already have any AI dedup suggestion are skipped. Use this when "
-            "asked whether there are items that could be duplicates, then call "
+            "already have an AI dedup suggestion or a persisted decision "
+            "(dismissed as Not a duplicate / confirmed) are skipped. Returns "
+            "at most 25 pairs per call; support paging with offset and check "
+            "has_more/next_offset. Use this when asked whether there are "
+            "items that could be duplicates (NOT for a request to run regular/"
+            "rule-based dedup, which uses run_regular_dedup), then call "
             "propose_dedup_hide for each plausible pair to create confirmation "
             "cards. Hidden releases are already hidden duplicates, not "
             "candidates."
@@ -1436,7 +1600,8 @@ _TOOLS = (
         "input_schema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum candidate pairs to return (default 10)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum candidate pairs to return (default 10; values above 25 are capped)."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Index of the first candidate pair to return (default 0; use next_offset for the next page)."},
             },
         },
         "handler": tool_find_dedup_candidates,
@@ -1473,7 +1638,10 @@ _TOOLS = (
             "confirmation card in the chat. Pass either a pending stored "
             "suggestion_id from list_dedup_suggestions, or release_a_id + "
             "release_b_id from find_dedup_candidates (optionally with a short "
-            "reason and confidence). Does NOT hide anything: the card shows "
+            "reason and confidence). Pairs already dismissed as 'Not a "
+            "duplicate' or already confirmed are refused and never re-proposed. "
+            "This is the ONLY tool that creates a dedup confirmation card; "
+            "listing pairs in text creates none. Does NOT hide anything: the card shows "
             "which copy will be hidden and which kept, and only the user's "
             "Confirm hide click performs it. Hide direction is ALWAYS chosen "
             "by the app from the fixed source priority MusicBrainz > Apple "
@@ -1580,6 +1748,32 @@ _TOOLS = (
             "required": ["artist_id", "artist_name", "source", "identifier"],
         },
         "handler": tool_propose_artist_link,
+    },
+    {
+        "name": "propose_artist_note",
+        "description": (
+            "Propose writing or replacing one tracked artist's note as an "
+            "editable confirmation card in the chat. Does NOT save anything: "
+            "the card shows the proposed note (and any current note it would "
+            "replace), lets the user edit the text, and only the user's Save "
+            "note click writes it as a manual note. Pass the exact artist_id "
+            "and artist_name from list_artists or get_artist, and research "
+            "identity facts with web_search first when needed. "
+            + artist_notes.NOTE_STYLE_GUIDE
+            + " No URLs, emails, promo or contact details. Call once per "
+            "artist; several calls in one turn are fine for a batch."
+        ),
+        "permission": "confirm",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "artist_id": {"type": "integer", "minimum": 1, "description": "Internal artist ID from list_artists."},
+                "artist_name": {"type": "string", "description": "The same artist's exact name from list_artists; the call is rejected if it doesn't match the ID."},
+                "note": {"type": "string", "description": f"Proposed one-line note, max {artist_notes.NOTE_SUGGESTED_MAX_LEN} characters (usually 20-60), compact identity phrase, no links/promo/contact details."},
+            },
+            "required": ["artist_id", "artist_name", "note"],
+        },
+        "handler": tool_propose_artist_note,
     },
     {
         "name": "propose_artist_add",
@@ -1718,6 +1912,25 @@ _TOOLS = (
             },
         },
         "handler": tool_get_ai_dedup_status,
+    },
+    {
+        "name": "run_regular_dedup",
+        "description": (
+            "Run the app's regular rule-based dedup pass immediately (same as "
+            "Run Dedup in Settings -> Maintenance): deterministic title/type/"
+            "tracklist duplicate detection. It hides duplicate releases and "
+            "restores ones that no longer duplicate, with NO confirmation "
+            "cards, and returns hidden, restored and total_hidden counts. Use "
+            "whenever the user asks to run/trigger regular, rule-based or "
+            "normal dedup. Do not use find_dedup_candidates or run_ai_dedup "
+            "for that request."
+        ),
+        "permission": "action",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
+        "handler": tool_run_regular_dedup,
     },
 )
 

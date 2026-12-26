@@ -24,6 +24,19 @@ DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_TIMEOUT = 180
 MIN_TIMEOUT = 10
 MAX_TIMEOUT = 600
+# Reasoning models spend a large part of the output budget on hidden
+# reasoning before writing a short answer. A low default (the old note
+# generator used 1024) makes them stop with finish_reason=length and empty
+# content. The default is comfortably above that while still fitting local
+# context windows; users can raise it in Settings.
+DEFAULT_MAX_TOKENS = 4096
+MIN_MAX_TOKENS = 256
+MAX_MAX_TOKENS = 32768
+# Display-only context size used for the assistant footer's context-fill
+# ring. It is never sent to the server; the server's own window governs.
+DEFAULT_CONTEXT_WINDOW = 32768
+MIN_CONTEXT_WINDOW = 1024
+MAX_CONTEXT_WINDOW = 1000000
 MAX_RETRIES = 2  # retries after the first attempt (3 attempts total)
 MAX_RETRY_SLEEP = 2.0
 _CRED_URL_RE = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
@@ -50,6 +63,32 @@ def _clamp_timeout(value) -> int:
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT
     return max(MIN_TIMEOUT, min(number, MAX_TIMEOUT))
+
+
+def _clamp_max_tokens(value) -> int:
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_TOKENS
+    return max(MIN_MAX_TOKENS, min(number, MAX_MAX_TOKENS))
+
+
+def _clamp_context_window(value) -> int:
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return DEFAULT_CONTEXT_WINDOW
+    return max(MIN_CONTEXT_WINDOW, min(number, MAX_CONTEXT_WINDOW))
+
+
+def _setting_enabled(value, default: bool = True) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _display_url(url: str) -> str:
@@ -87,6 +126,15 @@ def get_config(overrides: dict | None = None) -> dict:
     model = settings.get("llm_model", "") or ""
     api_key = settings.get("llm_api_key", "") or ""
     timeout = _clamp_timeout(settings.get("llm_timeout", DEFAULT_TIMEOUT))
+    max_tokens = _clamp_max_tokens(
+        settings.get("llm_max_tokens", DEFAULT_MAX_TOKENS)
+    )
+    max_tokens_enabled = _setting_enabled(
+        settings.get("llm_max_tokens_enabled", "1"), True
+    )
+    context_window = _clamp_context_window(
+        settings.get("llm_context_window", DEFAULT_CONTEXT_WINDOW)
+    )
     note_backfill = settings.get("llm_note_backfill", "0") == "1"
     dedup_suggestions = settings.get("llm_dedup_suggestions", "0") == "1"
 
@@ -99,12 +147,23 @@ def get_config(overrides: dict | None = None) -> dict:
             api_key = str(overrides.get("api_key")).strip()
         if overrides.get("timeout") is not None:
             timeout = _clamp_timeout(overrides.get("timeout"))
+        if overrides.get("max_tokens") is not None:
+            max_tokens = _clamp_max_tokens(overrides.get("max_tokens"))
+        if overrides.get("max_tokens_enabled") is not None:
+            max_tokens_enabled = _setting_enabled(
+                overrides.get("max_tokens_enabled"), True
+            )
+        if overrides.get("context_window") is not None:
+            context_window = _clamp_context_window(overrides.get("context_window"))
 
     return {
         "base_url": base_url.strip(),
         "model": model.strip(),
         "api_key": api_key.strip(),
         "timeout": timeout,
+        "max_tokens": max_tokens,
+        "max_tokens_enabled": max_tokens_enabled,
+        "context_window": context_window,
         "note_backfill": note_backfill,
         "dedup_suggestions": dedup_suggestions,
     }
@@ -122,6 +181,9 @@ def public_status() -> dict:
         "model": cfg["model"],
         "base_url": _display_url(cfg["base_url"]),
         "api_key_set": bool(cfg.get("api_key")),
+        "max_tokens": cfg.get("max_tokens", DEFAULT_MAX_TOKENS),
+        "max_tokens_enabled": bool(cfg.get("max_tokens_enabled", True)),
+        "context_window": int(cfg.get("context_window") or DEFAULT_CONTEXT_WINDOW),
         "note_backfill_enabled": bool(cfg.get("note_backfill")),
         "dedup_suggestions_enabled": bool(cfg.get("dedup_suggestions")),
     }
@@ -415,8 +477,15 @@ async def chat(
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
-    if max_tokens:
-        body["max_tokens"] = int(max_tokens)
+    # Explicit call budgets (e.g. AI dedup, connection test) win; otherwise
+    # use the configured output limit so chat and note generation can handle
+    # reasoning models without hitting the server's small default. When the
+    # user disables max output tokens, omit the field entirely so the server
+    # uses its own default.
+    send_max_tokens = bool(cfg.get("max_tokens_enabled", True))
+    effective_max_tokens = max_tokens or cfg.get("max_tokens")
+    if send_max_tokens and effective_max_tokens:
+        body["max_tokens"] = int(effective_max_tokens)
     if response_format:
         body["response_format"] = response_format
 

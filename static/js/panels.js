@@ -16,6 +16,12 @@ const LLM_BASE_URL_DEFAULT = "http://127.0.0.1:11434/v1";
 const LLM_TIMEOUT_DEFAULT = 180;
 const LLM_TIMEOUT_MIN = 10;
 const LLM_TIMEOUT_MAX = 600;
+const LLM_MAX_TOKENS_DEFAULT = 4096;
+const LLM_MAX_TOKENS_MIN = 256;
+const LLM_MAX_TOKENS_MAX = 32768;
+const LLM_CONTEXT_WINDOW_DEFAULT = 32768;
+const LLM_CONTEXT_WINDOW_MIN = 1024;
+const LLM_CONTEXT_WINDOW_MAX = 1000000;
 const WEB_SEARCH_BACKEND_DEFAULT = "ddg";
 const SEARXNG_URL_DEFAULT = "http://127.0.0.1:8080";
 const WEB_SEARCH_BACKENDS = ["ddg", "searxng", "off"];
@@ -42,6 +48,29 @@ function normalizeLlmTimeout(value) {
   if (!Number.isFinite(parsed)) return LLM_TIMEOUT_DEFAULT;
   return Math.max(LLM_TIMEOUT_MIN, Math.min(parsed, LLM_TIMEOUT_MAX));
 }
+
+function normalizeLlmMaxTokens(value) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return LLM_MAX_TOKENS_DEFAULT;
+  return Math.max(LLM_MAX_TOKENS_MIN, Math.min(parsed, LLM_MAX_TOKENS_MAX));
+}
+
+function normalizeLlmContextWindow(value) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return LLM_CONTEXT_WINDOW_DEFAULT;
+  return Math.max(LLM_CONTEXT_WINDOW_MIN, Math.min(parsed, LLM_CONTEXT_WINDOW_MAX));
+}
+
+function syncLlmMaxTokensEnabled() {
+  const toggle = document.getElementById("setting-llm-max-tokens-enabled");
+  const input = document.getElementById("setting-llm-max-tokens");
+  if (!toggle || !input) return;
+  input.disabled = !toggle.checked;
+  input.title = toggle.checked
+    ? ""
+    : "max_tokens is not sent; the server default is used";
+}
+document.getElementById("setting-llm-max-tokens-enabled")?.addEventListener("change", syncLlmMaxTokensEnabled);
 
 // Side panels sit beside the page on wide screens: the body gains right
 // padding the width of the open panel, so the sticky header and main content
@@ -284,6 +313,13 @@ async function loadSettings() {
       : "Not needed for local servers";
     document.getElementById("setting-llm-timeout").value =
       normalizeLlmTimeout(settings.llm_timeout);
+    document.getElementById("setting-llm-max-tokens").value =
+      normalizeLlmMaxTokens(settings.llm_max_tokens);
+    document.getElementById("setting-llm-max-tokens-enabled").checked =
+      settings.llm_max_tokens_enabled !== "0";
+    syncLlmMaxTokensEnabled();
+    document.getElementById("setting-llm-context-window").value =
+      normalizeLlmContextWindow(settings.llm_context_window);
     document.getElementById("setting-llm-note-backfill").checked =
       settings.llm_note_backfill === "1";
     document.getElementById("setting-web-search-backend").value =
@@ -323,6 +359,9 @@ async function loadSettings() {
     document.getElementById("setting-llm-api-key").value = "";
     document.getElementById("setting-llm-api-key").placeholder = "Not needed for local servers";
     document.getElementById("setting-llm-timeout").value = LLM_TIMEOUT_DEFAULT;
+    document.getElementById("setting-llm-max-tokens").value = LLM_MAX_TOKENS_DEFAULT;
+    document.getElementById("setting-llm-max-tokens-enabled").checked = true;
+    syncLlmMaxTokensEnabled();
     document.getElementById("setting-llm-note-backfill").checked = false;
     document.getElementById("setting-web-search-backend").value = WEB_SEARCH_BACKEND_DEFAULT;
     document.getElementById("setting-searxng-url").value = SEARXNG_URL_DEFAULT;
@@ -534,6 +573,14 @@ async function saveSettings(auto = false) {
   const llmTimeoutEl = document.getElementById("setting-llm-timeout");
   const llmTimeout = normalizeLlmTimeout(llmTimeoutEl.value);
   llmTimeoutEl.value = String(llmTimeout);
+  const llmMaxTokensEl = document.getElementById("setting-llm-max-tokens");
+  const llmMaxTokens = normalizeLlmMaxTokens(llmMaxTokensEl.value);
+  llmMaxTokensEl.value = String(llmMaxTokens);
+  const llmMaxTokensEnabled = document.getElementById("setting-llm-max-tokens-enabled").checked;
+  syncLlmMaxTokensEnabled();
+  const llmContextWindowEl = document.getElementById("setting-llm-context-window");
+  const llmContextWindow = normalizeLlmContextWindow(llmContextWindowEl.value);
+  llmContextWindowEl.value = String(llmContextWindow);
   const settings = {
     source_musicbrainz: document.getElementById("source-musicbrainz").checked ? "1" : "0",
     source_itunes: document.getElementById("source-itunes").checked ? "1" : "0",
@@ -548,6 +595,9 @@ async function saveSettings(auto = false) {
     llm_base_url: (document.getElementById("setting-llm-base-url").value || "").trim(),
     llm_model: (document.getElementById("setting-llm-model").value || "").trim(),
     llm_timeout: String(llmTimeout),
+    llm_max_tokens: String(llmMaxTokens),
+    llm_max_tokens_enabled: llmMaxTokensEnabled ? "1" : "0",
+    llm_context_window: String(llmContextWindow),
     llm_note_backfill: document.getElementById("setting-llm-note-backfill").checked ? "1" : "0",
     web_search_backend: normalizeWebSearchBackend(document.getElementById("setting-web-search-backend").value),
     searxng_url: (document.getElementById("setting-searxng-url").value || "").trim(),

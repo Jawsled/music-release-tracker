@@ -135,8 +135,8 @@ const _UI_ICON_NAMES = new Set([
   "add-link-horizontal", "brain", "thinking-atom", "close", "document", "edit", "export",
   "feed", "follow-add", "globe", "hidden", "human-approval",
   "import-download", "keyword-search",
-  "link-off-horizontal", "log", "memory-search", "open", "plus", "remove",
-  "search", "settings-cog", "tool-calling", "tool-call-star", "toolbox", "undo",
+  "link-off-horizontal", "log", "memory-search", "meter-gauge", "open", "plus", "remove",
+  "search", "settings-cog", "tool-calling", "tool-call-star", "token-usage-storage", "toolbox", "undo",
   "user-non-approval", "user-person", "users-people", "visible",
   "webhook-in", "webhook-out",
 ]);

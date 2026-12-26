@@ -171,6 +171,22 @@ def init_db():
             FOREIGN KEY (hide_release) REFERENCES releases(id) ON DELETE CASCADE,
             FOREIGN KEY (keeper_release) REFERENCES releases(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS dedup_pair_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            artist_id INTEGER NOT NULL,
+            release_low INTEGER NOT NULL,
+            release_high INTEGER NOT NULL,
+            decision TEXT NOT NULL,
+            origin TEXT DEFAULT 'candidate_card',
+            reason TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            UNIQUE(artist_id, release_low, release_high),
+            FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE,
+            FOREIGN KEY (release_low) REFERENCES releases(id) ON DELETE CASCADE,
+            FOREIGN KEY (release_high) REFERENCES releases(id) ON DELETE CASCADE
+        );
     """)
 
     migrations = [
@@ -279,6 +295,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_artists_sc ON artists(soundcloud_permalink)",
         "CREATE INDEX IF NOT EXISTS idx_artists_bc ON artists(bandcamp_url)",
         "CREATE INDEX IF NOT EXISTS idx_dedup_suggestions_artist ON dedup_suggestions(artist_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_dedup_pair_decisions_artist ON dedup_pair_decisions(artist_id, decision)",
     ]
     for sql in indexes:
         try:
@@ -2452,6 +2469,24 @@ DEDUP_SUGGESTION_PENDING = "pending"
 DEDUP_SUGGESTION_CONFIRMED = "confirmed"
 DEDUP_SUGGESTION_DISMISSED = "dismissed"
 DEDUP_SUGGESTION_STALE = "stale"
+# The UI labels a dismissed dedup pair explicitly as "not a duplicate".
+DEDUP_DISMISSED_LABEL = "Not a duplicate"
+DEDUP_PAIR_DECISION_NOT_DUPLICATE = "not_duplicate"
+DEDUP_PAIR_DECISION_CONFIRMED = "confirmed"
+
+
+def dedup_suggestion_status_label(status: str) -> str:
+    """Human label for a dedup suggestion/pair status."""
+    status = str(status or "").strip().lower()
+    if status == DEDUP_SUGGESTION_DISMISSED:
+        return DEDUP_DISMISSED_LABEL
+    if status == DEDUP_SUGGESTION_CONFIRMED:
+        return "Confirmed"
+    if status == DEDUP_SUGGESTION_PENDING:
+        return "Pending"
+    if status == DEDUP_SUGGESTION_STALE:
+        return "Stale"
+    return status.replace("_", " ").capitalize() if status else ""
 
 
 def get_visible_releases_for_ai_dedup() -> list[dict]:
@@ -2575,3 +2610,127 @@ def count_dedup_suggestions(status: str | None = None) -> int:
             "SELECT COUNT(*) AS cnt FROM dedup_suggestions"
         ).fetchone()
     return int(row["cnt"])
+
+
+# --- Candidate pair decisions (dismissed "not a duplicate" / confirmed) ---
+# Heuristic candidate cards have no dedup_suggestions row. Persisting their
+# decisions here keeps opted-out pairs out of future candidate and AI runs,
+# regardless of which release is the higher-priority (hide) copy.
+
+def _dedup_pair_bounds(release_a: int, release_b: int) -> tuple[int, int]:
+    a, b = int(release_a), int(release_b)
+    return (a, b) if a < b else (b, a)
+
+
+def get_dedup_pair_decision(
+    artist_id: int, release_a: int, release_b: int
+) -> dict | None:
+    low, high = _dedup_pair_bounds(release_a, release_b)
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM dedup_pair_decisions "
+        "WHERE artist_id = ? AND release_low = ? AND release_high = ?",
+        (int(artist_id), low, high),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_dedup_pair_decisions(artist_id: int | None = None) -> list[dict]:
+    conn = get_db()
+    if artist_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM dedup_pair_decisions WHERE artist_id = ? "
+            "ORDER BY id DESC",
+            (int(artist_id),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM dedup_pair_decisions ORDER BY id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_dedup_pair_decision_keys(artist_id: int) -> set[frozenset]:
+    """Canonical unordered pair keys already decided for this artist."""
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT release_low, release_high FROM dedup_pair_decisions "
+        "WHERE artist_id = ?",
+        (int(artist_id),),
+    ).fetchall()
+    return {frozenset((r["release_low"], r["release_high"])) for r in rows}
+
+
+def set_dedup_pair_decision(
+    artist_id: int,
+    release_a: int,
+    release_b: int,
+    decision: str,
+    *,
+    origin: str = "candidate_card",
+    reason: str = "",
+) -> int:
+    """Record or replace one unordered pair's decision; returns the row id."""
+    low, high = _dedup_pair_bounds(release_a, release_b)
+    now = _now_iso()
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO dedup_pair_decisions "
+        "(artist_id, release_low, release_high, decision, origin, reason, "
+        "created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(artist_id, release_low, release_high) DO UPDATE SET "
+        "decision = excluded.decision, origin = excluded.origin, "
+        "reason = excluded.reason, decided_at = excluded.decided_at",
+        (
+            int(artist_id), low, high, str(decision), str(origin),
+            str(reason or "")[:200], now, now,
+        ),
+    )
+    _maybe_commit()
+    row = conn.execute(
+        "SELECT id FROM dedup_pair_decisions "
+        "WHERE artist_id = ? AND release_low = ? AND release_high = ?",
+        (int(artist_id), low, high),
+    ).fetchone()
+    return int(row["id"])
+
+
+def clear_dedup_pair_decision(
+    artist_id: int, release_a: int, release_b: int
+) -> bool:
+    """Remove one pair decision (undo); returns True when a row was removed."""
+    low, high = _dedup_pair_bounds(release_a, release_b)
+    conn = get_db()
+    cur = conn.execute(
+        "DELETE FROM dedup_pair_decisions "
+        "WHERE artist_id = ? AND release_low = ? AND release_high = ?",
+        (int(artist_id), low, high),
+    )
+    _maybe_commit()
+    return cur.rowcount > 0
+
+
+def clear_dedup_pair_decision_for_pair(release_a: int, release_b: int) -> bool:
+    """Remove a pair decision when only the two release ids are known."""
+    low, high = _dedup_pair_bounds(release_a, release_b)
+    conn = get_db()
+    cur = conn.execute(
+        "DELETE FROM dedup_pair_decisions "
+        "WHERE release_low = ? AND release_high = ?",
+        (low, high),
+    )
+    _maybe_commit()
+    return cur.rowcount > 0
+
+
+def clear_dedup_pair_decisions_for_release(release_id: int) -> int:
+    """Remove decisions involving one release (legacy undo without pair ids)."""
+    rid = int(release_id)
+    conn = get_db()
+    cur = conn.execute(
+        "DELETE FROM dedup_pair_decisions "
+        "WHERE release_low = ? OR release_high = ?",
+        (rid, rid),
+    )
+    _maybe_commit()
+    return cur.rowcount
