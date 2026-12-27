@@ -61,6 +61,16 @@ function _saveAssistantUsage() {
     }));
   } catch { /* storage full/blocked: meters just won't persist */ }
 }
+function _resetAssistantUsage() {
+  _assistantLastUsage = null;
+  _assistantSessionUsage = {
+    prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+    rounds: 0, steps: 0, tool_cache_hits: 0,
+    cached_tokens: 0, cached_reported: false,
+  };
+  _saveAssistantUsage();
+  _updateAssistantUsageFooter();
+}
 // Keys ("s<msg>:<step>" / "L:<i>") of expanded trace rows, kept across
 // re-renders so streaming events and proposal updates don't collapse them.
 const _assistantOpenRows = new Set();
@@ -1679,6 +1689,9 @@ function clearAssistantChat() {
   } catch {
     /* ignore */
   }
+  // Clearing the conversation also starts a fresh usage session: last-turn
+  // and session token/round meters otherwise linger in memory and storage.
+  _resetAssistantUsage();
   _renderAssistantMessages();
   showToast("Chat cleared");
   if (!_assistantInput.disabled) _assistantInput.focus();

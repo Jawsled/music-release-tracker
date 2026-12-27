@@ -4572,6 +4572,7 @@ def _ai_dedup_tool_payload(**extra) -> dict:
     state = _ai_dedup_state
     summary = state.get("summary")
     running = bool(state.get("running"))
+    pending_rows = db.get_dedup_suggestions(db.DEDUP_SUGGESTION_PENDING)
     payload = {
         "running": running,
         "complete": not running,
@@ -4580,12 +4581,18 @@ def _ai_dedup_tool_payload(**extra) -> dict:
         "started_at": state.get("started_at") or "",
         "finished_at": state.get("finished_at") or "",
         "summary": summary,
-        "pending_suggestions": db.count_dedup_suggestions(
-            db.DEDUP_SUGGESTION_PENDING
-        ),
+        "pending_suggestions": len(pending_rows),
+        "pending_suggestion_ids": [int(row["id"]) for row in pending_rows],
     }
     if isinstance(summary, dict) and summary.get("error"):
         payload["error"] = str(summary["error"])
+    if not running and pending_rows:
+        payload["note"] = (
+            "Pending AI dedup suggestions exist. Do not ask the user whether to "
+            "propose cards: call propose_dedup_hide with suggestion_id for EVERY "
+            "id in pending_suggestion_ids in this turn so each appears as a "
+            "chat card. Proposing hides nothing; the card is the approval step."
+        )
     payload.update(extra)
     return payload
 
@@ -4612,7 +4619,7 @@ async def _assistant_run_ai_dedup(wait_seconds: int = 120) -> dict:
         return {
             "error": (
                 "AI duplicate suggestions are disabled. Enable 'AI duplicate "
-                "suggestions' in Settings -> Maintenance first."
+                "suggestions' in Settings -> Dedup / Maintenance first."
             )
         }
     if not llm.is_configured():
@@ -4861,7 +4868,12 @@ def _assistant_system_prompt() -> str:
         "plausible candidate pair worth acting on, call propose_dedup_hide "
         "with release_a_id and release_b_id (plus a short reason) in the same "
         "turn so the user gets a confirmation card. Do not end with only a "
-        "raw list of pairs.\n"
+        "raw list of pairs. NEVER ask the user for permission before "
+        "proposing cards or whether to propose candidates ('Should I propose "
+        "the candidates?', 'Would you like me to create cards?'). The card "
+        "itself is the approval step because proposing hides nothing: call "
+        "propose_dedup_hide immediately in the same turn for every plausible "
+        "pair or pending suggestion.\n"
         "- Judge each candidate yourself before proposing it: candidates are "
         "heuristic only and many are not duplicates. Never propose a pair "
         "whose titles differ in remixer (different remixers, remix vs "
@@ -4879,22 +4891,26 @@ def _assistant_system_prompt() -> str:
         "suggestion_id.\n"
         "- To run AI duplicate suggestions, call run_ai_dedup only when the "
         "user asks. It requires 'AI duplicate suggestions' enabled in Settings "
-        "-> Maintenance and a configured assistant; if it returns an error, "
-        "relay the required setup step. If running=true after the wait, call "
-        "get_ai_dedup_status with wait_seconds. When a run finishes with "
-        "pending suggestions, call list_dedup_suggestions and propose the "
-        "pending ones with propose_dedup_hide (suggestion_id) so they appear "
-        "as cards.\n"
+        "-> Dedup / Maintenance and a configured assistant; if it returns an "
+        "error, relay the required setup step. If running=true after the "
+        "wait, call get_ai_dedup_status with wait_seconds. When a run or "
+        "status check finishes with pending_suggestions > 0, ALWAYS propose "
+        "ALL pending suggestions as cards immediately in the same turn: use "
+        "pending_suggestion_ids from the result, or call "
+        "list_dedup_suggestions (pending) for the IDs, then call "
+        "propose_dedup_hide with suggestion_id once per pending suggestion. "
+        "Never ask the user whether to propose them or stop after listing "
+        "them; the cards are the confirmation step.\n"
         "- propose_dedup_hide only creates a confirmation card; it hides "
         "nothing. The app ALWAYS chooses hide direction automatically and "
         "never hides a copy the user restored, so do not pick a keeper or "
         "pass hide/keeper IDs, and do not mention the configured source "
         "priority order in your reply. Never auto-hide: nothing is hidden until the user clicks "
-        "Confirm hide on the card (or in Settings -> Maintenance). Never "
-        "claim a release was hidden unless a tool result confirms it.\n"
+        "Confirm hide on the card (or in Settings -> Dedup / Maintenance). "
+        "Never claim a release was hidden unless a tool result confirms it.\n"
         "- You cannot confirm or dismiss dedup suggestions yourself: tell the "
         "user to use the Confirm hide / Not a duplicate buttons on the card or "
-        "in Settings -> Maintenance. Dismissing marks the pair 'Not a "
+        "in Settings -> Dedup / Maintenance. Dismissing marks the pair 'Not a "
         "duplicate', leaves both rows visible, and is persisted so neither "
         "candidate nor AI runs suggest that pair again.\n"
         "REALITY:\n"
@@ -5140,6 +5156,36 @@ def _assistant_claims_cards(content: str) -> bool:
     return False
 
 
+_ASSISTANT_ASK_PROPOSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:should|shall|may|can)\s+i\b"
+    r"|\bwould\s+you\s+(?:like|want)\s+me\s+to\b"
+    r"|\bdo\s+you\s+want\s+me\s+to\b"
+    r"|\bwant\s+me\s+to\b"
+    r"|\blet\s+me\s+know\s+if\s+you(?:'d|\s+would)\s+like\s+me\s+to\b"
+    r")[^.\n?]{0,110}\b(?:"
+    r"propose|create|show|make|generate|turn|display|add|go\s+ahead"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _assistant_asks_to_propose(content: str) -> bool:
+    """True when a reply asks permission to propose/show candidate cards."""
+    text = str(content or "")
+    if not text:
+        return False
+    if _ASSISTANT_ASK_PROPOSE_RE.search(text):
+        return True
+    return bool(re.search(
+        r"\b(?:propose|create|show|make|generate|turn|display)\b"
+        r"[^.\n?]{0,80}\b(?:cards?|candidates?|suggestions?|pairs?|duplicates?"
+        r"|them|these|those)\b[^.\n?]{0,30}\?",
+        text,
+        re.IGNORECASE,
+    ))
+
+
 async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, context: str = "") -> dict:
     system_prompt = _assistant_system_prompt()
     if context:
@@ -5158,6 +5204,12 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
     trace: list[dict] = []
     tool_cache: dict[str, dict] = {}
     proposal_count = 0
+    dedup_proposal_count = 0
+    dedup_proposal_retry = False
+    dedup_candidate_seen = False
+    dedup_ai_pending_seen = False
+    dedup_pending_ids: set[int] = set()
+    dedup_proposed_suggestion_ids: set[int] = set()
     card_claim_retry = False
     # Token usage across this turn's model calls, surfaced in the chat
     # footer as a novelty meter (some servers report no usage at all).
@@ -5323,6 +5375,77 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
                     ),
                 })
                 continue
+            pending_remaining = (
+                dedup_pending_ids - dedup_proposed_suggestion_ids
+            )
+            needs_pending_cards = bool(pending_remaining) or (
+                dedup_ai_pending_seen and not dedup_proposed_suggestion_ids
+            )
+            needs_candidate_cards = (
+                dedup_candidate_seen and dedup_proposal_count == 0
+            )
+            needs_permission_fix = _assistant_asks_to_propose(content) and (
+                dedup_candidate_seen
+                or dedup_ai_pending_seen
+                or bool(dedup_pending_ids)
+                or dedup_proposal_count > 0
+            )
+            if (
+                not dedup_proposal_retry
+                and round_no < _ASSISTANT_MAX_ROUNDS
+                and (
+                    needs_pending_cards
+                    or needs_candidate_cards
+                    or needs_permission_fix
+                )
+            ):
+                dedup_proposal_retry = True
+                _add_log(
+                    "WARNING",
+                    "AI assistant asked before proposing dedup cards; asking "
+                    "it to propose the cards now",
+                )
+                retry_parts = []
+                if needs_pending_cards:
+                    if pending_remaining:
+                        sid_list = ", ".join(
+                            str(sid) for sid in sorted(pending_remaining)
+                        )
+                        retry_parts.append(
+                            "Pending AI dedup suggestion IDs still needing "
+                            f"cards: {sid_list}. Call propose_dedup_hide with "
+                            "suggestion_id for every one of them in this turn "
+                            "so the cards appear."
+                        )
+                    else:
+                        retry_parts.append(
+                            "There are pending AI dedup suggestions. Call "
+                            "list_dedup_suggestions (status='pending') if you "
+                            "do not have their IDs, then call "
+                            "propose_dedup_hide with suggestion_id for EVERY "
+                            "pending suggestion in this turn so the cards "
+                            "appear."
+                        )
+                if dedup_candidate_seen or not needs_pending_cards:
+                    retry_parts.append(
+                        "For each heuristic candidate pair you judge "
+                        "plausible, call propose_dedup_hide now in this turn "
+                        "with release_a_id + release_b_id and a short reason. "
+                        "If none is plausible, say briefly why."
+                    )
+                messages.append({"role": "assistant", "content": content})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Do not ask the user for permission to propose cards "
+                        "('Should I propose the candidates?', 'Would you like "
+                        "me to create cards?') and do not stop after listing "
+                        "candidates. The confirmation card itself is the "
+                        "approval step and proposing hides nothing. "
+                        + " ".join(retry_parts)
+                    ),
+                })
+                continue
             if str(reply.get("finish_reason") or "") == "length":
                 trunc_note = (
                     "_(Response truncated: the model reached its output token "
@@ -5398,9 +5521,41 @@ async def _run_assistant_chat(history: list[dict], config: dict, on_event=None, 
                 "result": result_text[:_ASSISTANT_TRACE_RESULT_CHARS],
                 **({"cached": True} if cached_hit else {}),
             }
-            if isinstance(result, dict) and isinstance(result.get("proposal"), dict):
-                entry["proposal"] = result["proposal"]
-                proposal_count += 1
+            if isinstance(result, dict):
+                if name == "find_dedup_candidates":
+                    candidates = result.get("candidates")
+                    if isinstance(candidates, list) and candidates:
+                        dedup_candidate_seen = True
+                elif name == "list_dedup_suggestions":
+                    suggestions = result.get("suggestions")
+                    if isinstance(suggestions, list):
+                        for suggestion in suggestions:
+                            if not isinstance(suggestion, dict):
+                                continue
+                            if suggestion.get("status") != db.DEDUP_SUGGESTION_PENDING:
+                                continue
+                            sid = suggestion.get("id")
+                            if isinstance(sid, int) and not isinstance(sid, bool):
+                                dedup_pending_ids.add(sid)
+                elif name in ("run_ai_dedup", "get_ai_dedup_status"):
+                    pending = result.get("pending_suggestions")
+                    if isinstance(pending, int) and not isinstance(pending, bool):
+                        if pending > 0 and not result.get("running"):
+                            dedup_ai_pending_seen = True
+                    ids = result.get("pending_suggestion_ids")
+                    if isinstance(ids, list):
+                        for sid in ids:
+                            if isinstance(sid, int) and not isinstance(sid, bool):
+                                dedup_pending_ids.add(sid)
+                proposal = result.get("proposal")
+                if isinstance(proposal, dict):
+                    entry["proposal"] = proposal
+                    proposal_count += 1
+                    if proposal.get("kind") == "dedup_hide":
+                        dedup_proposal_count += 1
+                        sid = proposal.get("suggestion_id")
+                        if isinstance(sid, int) and not isinstance(sid, bool):
+                            dedup_proposed_suggestion_ids.add(sid)
             trace.append(entry)
             emit({"type": "tool_end", **entry})
             messages.append({

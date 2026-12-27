@@ -146,7 +146,7 @@ function deezerArtistUrl(artist) {
 // Icons are rendered as CSS masks so currentColor adapts to every theme and
 // button state. Pass "ui-icon-gap" via extraClass for icon+label buttons.
 const _UI_ICON_NAMES = new Set([
-  "add-link-horizontal", "brain", "thinking-atom", "close", "document", "edit", "export",
+  "add-link-horizontal", "arrow-down", "arrow-u", "brain", "thinking-atom", "close", "document", "edit", "export",
   "feed", "follow-add", "globe", "hidden", "human-approval",
   "import-download", "keyword-search",
   "link-off-horizontal", "log", "memory-search", "meter-gauge", "open", "plus", "remove",

@@ -124,7 +124,6 @@ function toggleLogsPanel() {
     logsPanel.classList.remove("hidden");
     updateSidePanels();
     startLogsRefresh();
-    loadAiDedupSuggestions();
     logsPanel.querySelector(".popup-close-btn").focus();
   } else {
     logsPanel.classList.add("hidden");
@@ -286,11 +285,13 @@ async function loadSettings() {
     const settings = await api("/api/settings");
     loadedSettings = settings;
     // Default: MB/iTunes/SoundCloud enabled; Bandcamp and Deezer opt-in (off); dedup off
-    document.getElementById("source-musicbrainz").checked = settings.source_musicbrainz !== "0";
-    document.getElementById("source-itunes").checked = settings.source_itunes !== "0";
-    document.getElementById("source-bandcamp").checked = settings.source_bandcamp === "1";
-    document.getElementById("source-soundcloud").checked = settings.source_soundcloud !== "0";
-    document.getElementById("source-deezer").checked = settings.source_deezer === "1";
+    _sourceEnabled = {
+      musicbrainz: settings.source_musicbrainz !== "0",
+      itunes: settings.source_itunes !== "0",
+      bandcamp: settings.source_bandcamp === "1",
+      soundcloud: settings.source_soundcloud !== "0",
+      deezer: settings.source_deezer === "1",
+    };
     document.getElementById("setting-startup-refresh").checked = settings.startup_refresh === "1";
     document.getElementById("setting-startup-dedup").checked = settings.startup_dedup === "1";
     document.getElementById("setting-startup-artist-all").checked = settings.startup_artist_filter !== "favorites";
@@ -343,11 +344,13 @@ async function loadSettings() {
       settings.llm_dedup_suggestions === "1";
   } catch {
     // On error, default to the same initial state as a fresh install
-    document.getElementById("source-musicbrainz").checked = true;
-    document.getElementById("source-itunes").checked = true;
-    document.getElementById("source-bandcamp").checked = false;
-    document.getElementById("source-soundcloud").checked = true;
-    document.getElementById("source-deezer").checked = false;
+    _sourceEnabled = {
+      musicbrainz: true,
+      itunes: true,
+      bandcamp: false,
+      soundcloud: true,
+      deezer: false,
+    };
     document.getElementById("setting-startup-refresh").checked = false;
     document.getElementById("setting-startup-dedup").checked = false;
     document.getElementById("setting-startup-artist-all").checked = true;
@@ -379,6 +382,7 @@ async function loadSettings() {
   loadExplicitMap();
   loadSourcePriority();
   if (typeof loadAssistantStatus === "function") loadAssistantStatus();
+  if (typeof loadAiDedupSuggestions === "function") loadAiDedupSuggestions();
 }
 
 // --- Title ignore rules (dedup) ---
@@ -569,6 +573,22 @@ const SOURCE_PRIORITY_DEFAULTS = ["musicbrainz", "itunes", "bandcamp", "soundclo
 let _sourcePriority = [...SOURCE_PRIORITY_DEFAULTS];
 let _sourcePriorityDefaults = [...SOURCE_PRIORITY_DEFAULTS];
 let _sourcePrioritySaving = false;
+// Source checkboxes are rendered as part of the priority list so both
+// settings share one compact row per platform. Keep their state here so
+// reordering can re-render the list without losing unsaved toggle changes.
+let _sourceEnabled = {
+  musicbrainz: true,
+  itunes: true,
+  bandcamp: false,
+  soundcloud: true,
+  deezer: false,
+};
+function _syncSourceEnabledFromDom() {
+  for (const source of Object.keys(SOURCE_PRIORITY_LABELS)) {
+    const el = document.getElementById(`source-${source}`);
+    if (el) _sourceEnabled[source] = !!el.checked;
+  }
+}
 
 async function loadSourcePriority() {
   try {
@@ -589,15 +609,19 @@ function renderSourcePriority() {
   if (resetBtn) resetBtn.disabled = _sourcePrioritySaving;
   listEl.innerHTML = html`${_sourcePriority.map((source, i) => {
     const label = SOURCE_PRIORITY_LABELS[source] || source;
+    const enabled = _sourceEnabled[source] === true;
     const upDisabled = _sourcePrioritySaving || i === 0;
     const downDisabled = _sourcePrioritySaving || i === _sourcePriority.length - 1;
     return html`
-      <div class="priority-card" role="listitem">
+      <div class="priority-card source-card" role="listitem">
         <span class="priority-rank" aria-hidden="true">${i + 1}</span>
-        <span class="priority-name">${sourceIcon(source, 16)} ${label}</span>
+        <label class="priority-source-toggle" for="source-${source}">
+          <input type="checkbox" id="source-${source}" data-change-action="save-settings"${raw(enabled ? " checked" : "")}>
+          <span class="priority-name">${sourceIcon(source, 16)} ${label}</span>
+        </label>
         <span class="priority-controls">
-          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: -1 }))} aria-label="Move ${label} up" title="Move up"${raw(upDisabled ? " disabled" : "")}>&uarr;</button>
-          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: 1 }))} aria-label="Move ${label} down" title="Move down"${raw(downDisabled ? " disabled" : "")}>&darr;</button>
+          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: -1 }))} aria-label="Move ${label} up" title="Move up"${raw(upDisabled ? " disabled" : "")}>${uiIcon("arrow-u")}</button>
+          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: 1 }))} aria-label="Move ${label} down" title="Move down"${raw(downDisabled ? " disabled" : "")}>${uiIcon("arrow-down")}</button>
         </span>
       </div>`;
   })}`;
@@ -685,12 +709,13 @@ async function saveSettings(auto = false) {
   const llmContextWindowEl = document.getElementById("setting-llm-context-window");
   const llmContextWindow = normalizeLlmContextWindow(llmContextWindowEl.value);
   llmContextWindowEl.value = String(llmContextWindow);
+  _syncSourceEnabledFromDom();
   const settings = {
-    source_musicbrainz: document.getElementById("source-musicbrainz").checked ? "1" : "0",
-    source_itunes: document.getElementById("source-itunes").checked ? "1" : "0",
-    source_bandcamp: document.getElementById("source-bandcamp").checked ? "1" : "0",
-    source_soundcloud: document.getElementById("source-soundcloud").checked ? "1" : "0",
-    source_deezer: document.getElementById("source-deezer").checked ? "1" : "0",
+    source_musicbrainz: _sourceEnabled.musicbrainz ? "1" : "0",
+    source_itunes: _sourceEnabled.itunes ? "1" : "0",
+    source_bandcamp: _sourceEnabled.bandcamp ? "1" : "0",
+    source_soundcloud: _sourceEnabled.soundcloud ? "1" : "0",
+    source_deezer: _sourceEnabled.deezer ? "1" : "0",
     startup_refresh: document.getElementById("setting-startup-refresh").checked ? "1" : "0",
     startup_dedup: document.getElementById("setting-startup-dedup").checked ? "1" : "0",
     startup_artist_filter: document.getElementById("setting-startup-artist-favorites").checked ? "favorites" : "all",

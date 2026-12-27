@@ -725,9 +725,10 @@ def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
         "At most "
         f"{_MAX_CANDIDATES_PER_PAGE} pairs are returned per call; use "
         "offset=next_offset when has_more=true to page through the rest. For "
-        "each pair you judge plausible, call propose_dedup_hide with "
-        "release_a_id and release_b_id to show a confirmation card in the "
-        "chat."
+        "each pair you judge plausible, call propose_dedup_hide immediately "
+        "in this turn with release_a_id and release_b_id to show a "
+        "confirmation card in the chat. Do not ask the user for permission "
+        "before proposing: the card is the confirmation step."
     )
     if requested > capped:
         note += f" Requested limit {requested} was capped at {capped}."
@@ -809,7 +810,9 @@ def tool_list_dedup_suggestions(status: str = "pending", limit: int = 50) -> dic
             "Read-only list. Dismissed suggestions have status_label "
             f"'{db.DEDUP_DISMISSED_LABEL}' and must not be proposed again. To "
             "turn a pending suggestion into a chat confirmation card, call "
-            "propose_dedup_hide with its suggestion_id."
+            "propose_dedup_hide with its suggestion_id immediately in this "
+            "turn for every pending suggestion. Never ask the user whether "
+            "to propose them: the card is the confirmation step."
         ),
     }
 
@@ -824,8 +827,8 @@ def tool_propose_dedup_hide(
     """Propose hiding one copy of a duplicate pair via a confirmation card.
 
     Does NOT hide anything. The keeper/hide direction is always computed by
-    the app from the user's configured source priority (Settings > Dedup /
-    Maintenance) and a copy the user restored (``dedup_ignored``) is never
+    the app from the user's configured source priority (Settings > General >
+    Sources) and a copy the user restored (``dedup_ignored``) is never
     proposed for hiding, regardless of what the model would prefer.
     """
     sid = _parse_id(suggestion_id, "suggestion_id")
@@ -1759,8 +1762,10 @@ _TOOLS = (
             "has_more/next_offset. Use this when asked whether there are "
             "items that could be duplicates (NOT for a request to run regular/"
             "rule-based dedup, which uses run_regular_dedup), then call "
-            "propose_dedup_hide for each plausible pair to create confirmation "
-            "cards. Hidden releases are already hidden duplicates, not "
+            "propose_dedup_hide immediately in the same turn for each "
+            "plausible pair to create confirmation cards. Do not ask the user "
+            "for permission before proposing; the card is the confirmation "
+            "step. Hidden releases are already hidden duplicates, not "
             "candidates."
         ),
         "permission": "read",
@@ -1779,10 +1784,11 @@ _TOOLS = (
             "List stored AI duplicate-hide suggestions by status (pending by "
             "default) with release pairs, confidence and reason, plus status "
             "counts and whether AI dedup suggestions are enabled. Read-only: "
-            "to show a pending suggestion as a chat confirmation card, call "
-            "propose_dedup_hide with its suggestion_id. Only the user can "
-            "Confirm hide or Dismiss (in the chat card or Settings -> "
-            "Maintenance)."
+            "to show pending suggestions as chat confirmation cards, call "
+            "propose_dedup_hide immediately in the same turn with suggestion_id "
+            "for EVERY pending suggestion. Do not ask permission first. Only "
+            "the user can Confirm hide or Dismiss (in the chat card or "
+            "Settings -> Dedup / Maintenance)."
         ),
         "permission": "read",
         "input_schema": {
@@ -1812,8 +1818,10 @@ _TOOLS = (
             "which copy will be hidden and which kept, and only the user's "
             "Confirm hide click performs it. Hide direction is ALWAYS chosen "
             "by the app from the user's configured source priority (Settings "
-            "> Dedup / Maintenance; never hiding a restored copy); "
-            "you cannot choose a keeper. Call once per pair."
+            "> General > Sources; never hiding a restored copy); "
+            "you cannot choose a keeper. Call once per pair. NEVER ask the "
+            "user for permission before calling this tool ('Should I propose "
+            "the candidates?'): the card is the approval step."
         ),
         "permission": "confirm",
         "input_schema": {
@@ -2046,14 +2054,17 @@ _TOOLS = (
         "name": "run_ai_dedup",
         "description": (
             "Start the app's AI duplicate-suggestion job (same as Run AI Dedup "
-            "in Settings -> Maintenance), optionally waiting up to wait_seconds, "
-            "and return progress/results plus the pending suggestion count. "
-            "Requires 'AI duplicate suggestions' to be enabled and the AI "
-            "assistant configured; otherwise returns an error explaining what "
-            "is missing. Use only when the user asks to run AI dedup. Nothing "
-            "is hidden automatically - the user must confirm suggestions in "
-            "Settings -> Maintenance. If running=true after the wait, call "
-            "get_ai_dedup_status."
+            "in Settings -> Dedup / Maintenance), optionally waiting up to "
+            "wait_seconds, and return progress/results plus pending_suggestions "
+            "and pending_suggestion_ids. Requires 'AI duplicate suggestions' to "
+            "be enabled and the AI assistant configured; otherwise returns an "
+            "error explaining what is missing. Use only when the user asks to "
+            "run AI dedup. When it finishes with pending suggestions, call "
+            "propose_dedup_hide for EVERY pending suggestion immediately in the "
+            "same turn so cards appear; never ask whether to propose them. "
+            "Nothing is hidden automatically - the user must confirm "
+            "suggestions in the cards or Settings -> Dedup / Maintenance. If "
+            "running=true after the wait, call get_ai_dedup_status."
         ),
         "permission": "action",
         "input_schema": {
@@ -2069,8 +2080,10 @@ _TOOLS = (
         "description": (
             "Check progress/results of the AI duplicate-suggestion job, "
             "optionally waiting up to wait_seconds (max 120), including pending "
-            "suggestion count. Use after run_ai_dedup returns running=true or "
-            "when asked about AI dedup status."
+            "suggestions and pending_suggestion_ids. Use after run_ai_dedup "
+            "returns running=true or when asked about AI dedup status. When "
+            "finished with pending suggestions, propose ALL of them as cards "
+            "immediately with propose_dedup_hide; never ask permission first."
         ),
         "permission": "read",
         "input_schema": {
@@ -2085,7 +2098,7 @@ _TOOLS = (
         "name": "run_regular_dedup",
         "description": (
             "Run the app's regular rule-based dedup pass immediately (same as "
-            "Run Dedup in Settings -> Maintenance): deterministic title/type/"
+            "Run Dedup in Settings -> Dedup / Maintenance): deterministic title/type/"
             "tracklist duplicate detection. It hides duplicate releases and "
             "restores ones that no longer duplicate, with NO confirmation "
             "cards, and returns hidden, restored and total_hidden counts. Use "

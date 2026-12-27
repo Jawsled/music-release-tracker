@@ -1014,7 +1014,10 @@ check("assistant: run_ai_dedup completes",
       rrun.get("complete") is True
       and isinstance(rrun.get("summary"), dict)
       and not rrun["summary"].get("error")
-      and isinstance(rrun.get("pending_suggestions"), int), repr(rrun))
+      and isinstance(rrun.get("pending_suggestions"), int)
+      and isinstance(rrun.get("pending_suggestion_ids"), list)
+      and len(rrun["pending_suggestion_ids"]) == rrun["pending_suggestions"],
+      repr(rrun))
 rstat = asyncio.run(assistant_tools.execute_tool_async(
     "get_ai_dedup_status", {}))
 check("assistant: get_ai_dedup_status",
@@ -1072,6 +1075,20 @@ check("assistant prompt requires dedup proposal cards",
       "propose_dedup_hide" in sysp
       and "Never auto-hide" in sysp
       and "do not mention the configured source priority order" in sysp)
+check("assistant prompt forbids asking before proposing dedup cards",
+      "NEVER ask the user for permission before " in sysp
+      and "Should I propose the candidates?" in sysp
+      and "pending_suggestion_ids" in sysp
+      and "ALWAYS propose ALL pending suggestions as cards" in sysp,
+      repr(sysp))
+check("assistant asks-to-propose detector",
+      app._assistant_asks_to_propose("Should I propose the candidates?")
+      and app._assistant_asks_to_propose(
+          "Would you like me to create confirmation cards for these?")
+      and app._assistant_asks_to_propose(
+          "I found 3 candidate pairs. Want me to propose them?")
+      and not app._assistant_asks_to_propose(
+          "I proposed the cards and nothing is hidden yet."))
 
 pbody = app.DedupProposalConfirmRequest(release_a_id=pd_mb, release_b_id=pd_it)
 cres2 = asyncio.run(app.confirm_dedup_proposal(pbody))
@@ -1190,6 +1207,87 @@ check("assistant turn: proposal card in trace",
 check("assistant turn: proposal did not auto-hide",
       rel_row(lp_it)["is_visible"] == 1
       and rel_row(lp_mb)["is_visible"] == 1)
+
+# A model that asks "Should I propose the candidates?" must be corrected and
+# made to create the pending AI dedup cards in the same turn.
+rp_artist = mk_artist("Retry Pending Artist")
+rp_mb = mk_release("musicbrainz", "Cascade Sessions", "Album", "2024-09-01", rp_artist)
+rp_it = mk_release("itunes", "Cascade", "Album", "2024-09-01", rp_artist)
+rp_sid = db.create_dedup_suggestion(
+    artist_id=rp_artist, hide_release=rp_it, keeper_release=rp_mb,
+    confidence=0.9, reason="Same album on two stores.")
+retry_prompts = []
+
+
+async def ask_then_propose_chat(messages, *, tools=None, config=None, **kwargs):
+    retry_prompts.append([m.get("content") for m in messages])
+    corrected = any(
+        m.get("role") == "user"
+        and "Do not ask the user for permission to propose cards"
+        in str(m.get("content") or "")
+        for m in messages
+    )
+    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    if corrected and not any(m.get("role") == "tool" for m in messages[-2:]):
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_prop_sid",
+                "type": "function",
+                "function": {
+                    "name": "propose_dedup_hide",
+                    "arguments": json.dumps({"suggestion_id": rp_sid}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    if not tool_msgs:
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_list_pending",
+                "type": "function",
+                "function": {
+                    "name": "list_dedup_suggestions",
+                    "arguments": json.dumps({"status": "pending"}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    if not corrected:
+        return {
+            "content": "Should I propose the candidates as cards?",
+            "finish_reason": "stop",
+        }
+    return {
+        "content": "Proposed the pending suggestion as a card.",
+        "finish_reason": "stop",
+    }
+
+
+llm.chat = ask_then_propose_chat
+try:
+    retryres = asyncio.run(app._run_assistant_chat(
+        [{"role": "user", "content": "Show my pending AI dedup suggestions."}],
+        llm.get_config(),
+    ))
+finally:
+    llm.chat = fake_chat
+retry_props = [e.get("proposal") for e in (retryres.get("trace") or [])
+               if isinstance(e.get("proposal"), dict)]
+check("assistant turn: permission question is corrected with cards",
+      retryres.get("status") == "ok"
+      and "Should I propose" not in str(retryres.get("reply") or "")
+      and any(
+          "Do not ask the user for permission to propose cards" in str(m)
+          for call in retry_prompts for m in call
+      )
+      and any(
+          p.get("kind") == "dedup_hide"
+          and p.get("suggestion_id") == rp_sid
+          for p in retry_props
+      ),
+      repr(retryres))
 
 # =====================================================================
 print("\n=== 13. configurable source priority + re-evaluation ===")

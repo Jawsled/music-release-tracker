@@ -3,7 +3,7 @@
 Deterministic candidate generation (per artist, visible releases only) plus
 one batched LLM call per artist. The model only sees titles/types/dates/
 sources; verdicts are validated, the app always picks which copy to keep from
-the configured source priority (Settings > Dedup / Maintenance, never hiding
+the configured source priority (Settings > General > Sources, never hiding
 a copy the user restored), and every suggestion waits for an explicit user
 confirm in the Settings panel or a chat card before anything is hidden.
 """
