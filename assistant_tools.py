@@ -19,7 +19,7 @@ import json
 import logging
 import re
 from datetime import date
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import db
 import websearch
@@ -29,6 +29,7 @@ import dedup_ai
 import musicbrainz
 import soundcloud
 import artist_notes
+import deezer
 
 logger = logging.getLogger("music-release-tracker.assistant_tools")
 
@@ -38,14 +39,15 @@ _RELEASE_TYPES = {
     "single": "Single",
     "other": "Other",
 }
-_RELEASE_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud")
+_RELEASE_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer")
 _RELEASE_SORTS = ("newest", "oldest", "artist")
-_LINK_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud")
+_LINK_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer")
 _SOURCE_LABELS = {
     "musicbrainz": "MusicBrainz",
     "itunes": "Apple Music",
     "bandcamp": "Bandcamp",
     "soundcloud": "SoundCloud",
+    "deezer": "Deezer",
 }
 _MBID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -167,9 +169,53 @@ def _parse_source(value) -> str:
         return ""
     if text not in _RELEASE_SOURCES:
         raise ValueError(
-            "source must be musicbrainz, itunes, bandcamp or soundcloud"
+            "source must be musicbrainz, itunes, bandcamp, soundcloud or deezer"
         )
     return text
+
+
+def _deezer_enabled(settings=None) -> bool:
+    if settings is None:
+        settings = db.get_all_settings()
+    return str(settings.get("source_deezer", "0")).strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
+def _require_deezer_enabled() -> None:
+    if not _deezer_enabled():
+        raise ValueError(
+            "Deezer is disabled by default; enable the Deezer source in Settings first"
+        )
+
+
+def _parse_deezer_identifier(value, kind="artist") -> int:
+    """Return a positive numeric Deezer artist or album ID from an ID or URL."""
+    text = str(value or "").strip()
+    parsed = None
+    if kind == "artist":
+        parsed = deezer.parse_artist_url(text)
+    elif re.fullmatch(r"[0-9]+", text):
+        parsed = int(text)
+    else:
+        try:
+            url = urlparse(text)
+        except ValueError:
+            url = None
+        if url is not None and url.scheme in ("http", "https"):
+            host = (url.hostname or "").lower()
+            if host in ("deezer.com", "www.deezer.com"):
+                parts = [part for part in url.path.split("/") if part]
+                for index, part in enumerate(parts[:-1]):
+                    if part.lower() == kind and re.fullmatch(r"[0-9]+", parts[index + 1]):
+                        parsed = int(parts[index + 1])
+                        break
+    if parsed is None or parsed < 1:
+        raise ValueError(
+            f"Deezer {kind} identifier must be a positive numeric ID or a "
+            f"Deezer {kind} URL"
+        )
+    return parsed
 
 
 def _parse_sort(value) -> str:
@@ -250,6 +296,8 @@ def _artist_sources(artist: dict) -> list[str]:
         sources.append("soundcloud")
     if (artist.get("bandcamp_url") or "").strip():
         sources.append("bandcamp")
+    if artist.get("deezer_id") or (artist.get("deezer_url") or "").strip():
+        sources.append("deezer")
     return sources
 
 
@@ -309,6 +357,8 @@ def tool_get_library_overview() -> dict:
         enabled_sources.append("bandcamp")
     if settings.get("source_soundcloud", "1") == "1":
         enabled_sources.append("soundcloud")
+    if _deezer_enabled(settings):
+        enabled_sources.append("deezer")
     return {
         "today": date.today().isoformat(),
         "artists": {
@@ -607,6 +657,24 @@ def _dedup_release_url(row: dict) -> str:
         return ""
     if source == "bandcamp":
         return mb_url
+    if source == "deezer":
+        album_id = str(row.get("deezer_album_id") or "").strip()
+        if re.fullmatch(r"[0-9]+", album_id):
+            return f"https://www.deezer.com/album/{album_id}"
+        # Deezer rows may have a Deezer URL in a generic URL column.  Never
+        # reinterpret that value as a MusicBrainz streaming link.
+        for raw_url in (
+            row.get("deezer_url"), row.get("url"), mb_url
+        ):
+            raw_url = str(raw_url or "").strip()
+            if not raw_url:
+                continue
+            try:
+                album_id = _parse_deezer_identifier(raw_url, "album")
+            except ValueError:
+                continue
+            return f"https://www.deezer.com/album/{album_id}"
+        return ""
     return mb_url
 
 
@@ -756,8 +824,8 @@ def tool_propose_dedup_hide(
     """Propose hiding one copy of a duplicate pair via a confirmation card.
 
     Does NOT hide anything. The keeper/hide direction is always computed by
-    the app from ``db.source_priority`` (MusicBrainz > iTunes > Bandcamp >
-    SoundCloud) and a copy the user restored (``dedup_ignored``) is never
+    the app from the user's configured source priority (Settings > Dedup /
+    Maintenance) and a copy the user restored (``dedup_ignored``) is never
     proposed for hiding, regardless of what the model would prefer.
     """
     sid = _parse_id(suggestion_id, "suggestion_id")
@@ -917,7 +985,12 @@ def tool_get_release_details(release_id: int) -> dict:
         "hidden_reason": row.get("hidden_reason") or "",
         "duplicate_of": row.get("duplicate_of"),
         "first_seen_at": row.get("first_seen_at") or "",
-        "url": row.get("mb_url") or "",
+        "url": (
+            _dedup_release_url(row)
+            if str(row.get("source") or "").lower() == "deezer"
+            else row.get("mb_url") or ""
+        ),
+        "deezer_album_id": row.get("deezer_album_id"),
         "track_titles": [str(t) for t in tracks if str(t).strip()],
         "credits": _safe_json(row.get("credits"), []),
     }
@@ -941,13 +1014,13 @@ async def tool_search_artist_sources(query, sources=None) -> dict:
             sources = [part.strip() for part in sources.split(",") if part.strip()]
         if not isinstance(sources, list):
             raise ValueError("sources must be a list of source names")
-        if len(sources) > 4:
-            raise ValueError("sources may list at most 4 source names")
+        if len(sources) > 5:
+            raise ValueError("sources may list at most 5 source names")
         for value in sources:
             name = str(value or "").strip().lower()
             if name not in _LINK_SOURCES:
                 raise ValueError(
-                    "sources must be musicbrainz, itunes, bandcamp or soundcloud"
+                    "sources must be musicbrainz, itunes, bandcamp, soundcloud or deezer"
                 )
             if name not in source_list:
                 source_list.append(name)
@@ -971,6 +1044,10 @@ def _find_source_owner(source: str, identifier: str, artist_id: int) -> dict | N
             return other
         if source == "itunes" and str(other.get("itunes_artist_id") or "") == identifier:
             return other
+    if source == "deezer":
+        if re.fullmatch(r"[0-9]+", identifier):
+            return db.get_artist_by_deezer_id(int(identifier))
+        return db.get_artist_by_deezer_url(identifier)
     return None
 
 
@@ -1006,6 +1083,49 @@ def _names_related(tracked_name: str, profile_name: str) -> bool:
     )
 
 
+async def _mb_artist_links(mbid: str) -> dict:
+    """Cached MusicBrainz URL relationships for an artist, or {} on failure."""
+    mbid = str(mbid or "").strip()
+    if not mbid or not _MBID_RE.match(mbid):
+        return {}
+    try:
+        links = await cache.cached(
+            f"mb_links:v2:{mbid}",
+            cache.TTL_MB_LINKS,
+            lambda: musicbrainz.get_artist_links(mbid),
+        )
+    except Exception:
+        return {}
+    return links if isinstance(links, dict) else {}
+
+
+def _mb_confirms_link(links: dict, source: str, identifier: str) -> bool:
+    """True when an artist's MB URL relationships confirm this exact link."""
+    if not links:
+        return False
+    if source == "itunes":
+        confirmed = str(links.get("itunes_artist_id") or "").strip()
+        return bool(confirmed) and confirmed == str(identifier or "").strip()
+    if source == "soundcloud":
+        confirmed = str(links.get("soundcloud_permalink") or "").strip().strip("/")
+        current = str(identifier or "").strip().strip("/")
+        return bool(confirmed) and confirmed.lower() == current.lower()
+    if source == "bandcamp":
+        confirmed = bandcamp.normalize_profile_url(str(links.get("bandcamp_url") or ""))
+        current = bandcamp.normalize_profile_url(str(identifier or ""))
+        return bool(confirmed) and confirmed == current
+    if source == "deezer":
+        confirmed = str(links.get("deezer_id") or "").strip()
+        if not confirmed:
+            return False
+        try:
+            current = str(_parse_deezer_identifier(identifier, "artist"))
+        except ValueError:
+            current = str(identifier or "").strip()
+        return confirmed == current
+    return False
+
+
 async def _soundcloud_candidate_evidence(artist: dict, permalink: str) -> dict:
     """Check whether a SoundCloud profile plausibly belongs to this artist.
 
@@ -1023,20 +1143,10 @@ async def _soundcloud_candidate_evidence(artist: dict, permalink: str) -> dict:
         "sc_releases": 0,
         "reputable": False,
     }
-    mbid = (artist.get("mbid") or "").strip()
-    if mbid and _MBID_RE.match(mbid):
-        try:
-            links = await cache.cached(
-                f"mb_links:{mbid}",
-                cache.TTL_MB_LINKS,
-                lambda: musicbrainz.get_artist_links(mbid),
-            )
-        except Exception:
-            links = {}
-        confirmed = str((links or {}).get("soundcloud_permalink") or "").strip().strip("/")
-        if confirmed and confirmed.lower() == permalink.lower():
-            evidence["mb_confirmed"] = True
-            return evidence
+    links = await _mb_artist_links(artist.get("mbid") or "")
+    if _mb_confirms_link(links, "soundcloud", permalink):
+        evidence["mb_confirmed"] = True
+        return evidence
     try:
         stats = await soundcloud.get_artist_profile_summary(permalink)
     except Exception:
@@ -1081,7 +1191,7 @@ async def tool_propose_artist_link(artist_id, source, identifier, artist_name=""
         )
     source = str(source or "").strip().lower()
     if source not in _LINK_SOURCES:
-        raise ValueError("source must be musicbrainz, itunes, bandcamp or soundcloud")
+        raise ValueError("source must be musicbrainz, itunes, bandcamp, soundcloud or deezer")
     identifier = str(identifier or "").strip()
     if not identifier:
         raise ValueError("identifier is required")
@@ -1141,7 +1251,7 @@ async def tool_propose_artist_link(artist_id, source, identifier, artist_name=""
             }
         owner = db.get_artist_by_bandcamp_url(host)
         url = f"https://{host}"
-    else:
+    elif source == "soundcloud":
         match = re.search(r"soundcloud\.com/([^/?#\s]+)", identifier, re.I)
         if match:
             identifier = match.group(1)
@@ -1166,6 +1276,30 @@ async def tool_propose_artist_link(artist_id, source, identifier, artist_name=""
             }
         owner = db.get_artist_by_soundcloud_permalink(identifier)
         url = f"https://soundcloud.com/{identifier}"
+    elif source == "deezer":
+        _require_deezer_enabled()
+        identifier = str(_parse_deezer_identifier(identifier, "artist"))
+        current = str(artist.get("deezer_id") or "")
+        current_url = (artist.get("deezer_url") or "").strip()
+        current_from_url = None
+        if current_url:
+            try:
+                current_from_url = _parse_deezer_identifier(current_url, "artist")
+            except ValueError:
+                current_from_url = None
+        if current == identifier or current_from_url == int(identifier):
+            return {"proposal": None, "message": "That Deezer artist is already linked."}
+        if current or current_url:
+            return {
+                "proposal": None,
+                "message": (
+                    f"{artist.get('name') or 'This artist'} already has Deezer "
+                    f"linked ({current or current_url}). Unlink the current one first "
+                    "if you really want to replace it."
+                ),
+            }
+        owner = _find_source_owner(source, identifier, artist["id"])
+        url = f"https://www.deezer.com/artist/{identifier}"
     if owner and owner["id"] != artist["id"]:
         return {
             "proposal": None,
@@ -1199,6 +1333,13 @@ async def tool_propose_artist_link(artist_id, source, identifier, artist_name=""
                         "manually from the artist menu."
                     ),
                 }
+    elif source != "musicbrainz":
+        # The confirmation card doubles as the user's reassurance that a
+        # suggested profile is the real artist: flag links confirmed by MB URL
+        # relationships.
+        links = await _mb_artist_links(artist.get("mbid") or "")
+        if _mb_confirms_link(links, source, identifier):
+            evidence = {"mb_confirmed": True}
     return {
         "requires_confirmation": True,
         "proposal": {
@@ -1280,7 +1421,7 @@ async def _soundcloud_add_issue(name: str, mbid: str, permalink: str) -> str:
     if mbid and _MBID_RE.match(mbid):
         try:
             links = await cache.cached(
-                f"mb_links:{mbid}",
+                f"mb_links:v2:{mbid}",
                 cache.TTL_MB_LINKS,
                 lambda: musicbrainz.get_artist_links(mbid),
             )
@@ -1317,6 +1458,7 @@ async def tool_propose_artist_add(
     itunes_artist_id="",
     bandcamp_url="",
     soundcloud_permalink="",
+    deezer_id="",
     disambiguation="",
 ) -> dict:
     name = str(name or "").strip()
@@ -1326,26 +1468,36 @@ async def tool_propose_artist_add(
         raise ValueError("name is too long")
     all_artists = db.get_all_artists()
     sources: list[dict] = []
+    mb_links: dict = {}
+
+    def _source_row(source: str, value: str, label: str, url: str) -> dict:
+        row = {"source": source, "id": value, "label": label, "url": url}
+        if _mb_confirms_link(mb_links, source, value):
+            row["evidence"] = {"mb_confirmed": True}
+        return row
+
     if mbid:
         value = str(mbid).strip()
         if not _MBID_RE.match(value):
             raise ValueError("mbid must be a MusicBrainz MBID")
         if any((a.get("mbid") or "") == value for a in all_artists):
             return {"proposal": None, "message": "That MusicBrainz artist is already tracked."}
-        sources.append({
-            "source": "musicbrainz", "id": value, "label": "MusicBrainz",
-            "url": f"https://musicbrainz.org/artist/{value}",
-        })
+        if any((itunes_artist_id, bandcamp_url, soundcloud_permalink, deezer_id)):
+            mb_links = await _mb_artist_links(value)
+        sources.append(_source_row(
+            "musicbrainz", value, "MusicBrainz",
+            f"https://musicbrainz.org/artist/{value}",
+        ))
     if itunes_artist_id:
         value = str(itunes_artist_id).strip()
         if not value.isdigit():
             raise ValueError("itunes_artist_id must be numeric")
         if any(str(a.get("itunes_artist_id") or "") == value for a in all_artists):
             return {"proposal": None, "message": "That Apple Music artist is already tracked."}
-        sources.append({
-            "source": "itunes", "id": value, "label": "Apple Music",
-            "url": f"https://music.apple.com/artist/{value}",
-        })
+        sources.append(_source_row(
+            "itunes", value, "Apple Music",
+            f"https://music.apple.com/artist/{value}",
+        ))
     if bandcamp_url:
         host = bandcamp.normalize_profile_url(str(bandcamp_url))
         if not host:
@@ -1353,10 +1505,9 @@ async def tool_propose_artist_add(
         owner = db.get_artist_by_bandcamp_url(host)
         if owner:
             return {"proposal": None, "message": f"That Bandcamp profile is already linked to {owner.get('name') or 'another artist'}."}
-        sources.append({
-            "source": "bandcamp", "id": host, "label": "Bandcamp",
-            "url": f"https://{host}",
-        })
+        sources.append(_source_row(
+            "bandcamp", host, "Bandcamp", f"https://{host}",
+        ))
     if soundcloud_permalink:
         value = str(soundcloud_permalink).strip()
         match = re.search(r"soundcloud\.com/([^/?#\s]+)", value, re.I)
@@ -1368,16 +1519,32 @@ async def tool_propose_artist_add(
         owner = db.get_artist_by_soundcloud_permalink(value)
         if owner:
             return {"proposal": None, "message": f"That SoundCloud profile is already linked to {owner.get('name') or 'another artist'}."}
-        issue = await _soundcloud_add_issue(name, str(mbid or "").strip(), value)
-        if issue:
-            return {"proposal": None, "message": issue}
-        sources.append({
-            "source": "soundcloud", "id": value, "label": "SoundCloud",
-            "url": f"https://soundcloud.com/{value}",
-        })
+        if not _mb_confirms_link(mb_links, "soundcloud", value):
+            issue = await _soundcloud_add_issue(name, str(mbid or "").strip(), value)
+            if issue:
+                return {"proposal": None, "message": issue}
+        sources.append(_source_row(
+            "soundcloud", value, "SoundCloud",
+            f"https://soundcloud.com/{value}",
+        ))
+    if deezer_id:
+        _require_deezer_enabled()
+        deezer_artist_id = _parse_deezer_identifier(deezer_id, "artist")
+        value = str(deezer_artist_id)
+        owner = db.get_artist_by_deezer_id(deezer_artist_id)
+        if not owner:
+            owner = db.get_artist_by_deezer_url(
+                f"https://www.deezer.com/artist/{deezer_artist_id}"
+            )
+        if owner:
+            return {"proposal": None, "message": f"That Deezer artist is already linked to {owner.get('name') or 'another artist'}."}
+        sources.append(_source_row(
+            "deezer", value, "Deezer",
+            f"https://www.deezer.com/artist/{deezer_artist_id}",
+        ))
     if not sources:
         raise ValueError(
-            "Provide at least one source: mbid, itunes_artist_id, bandcamp_url or soundcloud_permalink"
+            "Provide at least one source: mbid, itunes_artist_id, bandcamp_url, soundcloud_permalink or deezer_id"
         )
     existing = next(
         (a for a in all_artists if (a.get("name") or "").strip().casefold() == name.casefold()),
@@ -1545,7 +1712,7 @@ _TOOLS = (
                 "end_date": {"type": "string", "description": "End date YYYY-MM-DD, inclusive."},
                 "artist_id": {"type": "integer", "minimum": 1, "description": "Optional internal artist ID."},
                 "release_type": {"type": "string", "enum": ["Album", "EP", "Single", "Other"], "description": "Optional release type filter."},
-                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud"], "description": "Optional source filter."},
+                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"], "description": "Optional source filter."},
                 "include_hidden": {"type": "boolean", "description": "Include hidden duplicate releases (default false)."},
                 "search": {"type": "string", "description": "Optional text match in title or artist name."},
                 "sort": {"type": "string", "enum": ["newest", "oldest", "artist"], "description": "Sort order (default newest)."},
@@ -1572,7 +1739,7 @@ _TOOLS = (
                 "end_date": {"type": "string", "description": "End date YYYY-MM-DD, inclusive."},
                 "artist_id": {"type": "integer", "minimum": 1, "description": "Optional internal artist ID."},
                 "release_type": {"type": "string", "enum": ["Album", "EP", "Single", "Other"], "description": "Optional release type filter."},
-                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud"], "description": "Optional source filter."},
+                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"], "description": "Optional source filter."},
                 "include_hidden": {"type": "boolean", "description": "Include hidden duplicate releases (default false)."},
                 "search": {"type": "string", "description": "Optional text match in title or artist name."},
             },
@@ -1644,8 +1811,8 @@ _TOOLS = (
             "listing pairs in text creates none. Does NOT hide anything: the card shows "
             "which copy will be hidden and which kept, and only the user's "
             "Confirm hide click performs it. Hide direction is ALWAYS chosen "
-            "by the app from the fixed source priority MusicBrainz > Apple "
-            "Music > Bandcamp > SoundCloud (never hiding a restored copy); "
+            "by the app from the user's configured source priority (Settings "
+            "> Dedup / Maintenance; never hiding a restored copy); "
             "you cannot choose a keeper. Call once per pair."
         ),
         "permission": "confirm",
@@ -1703,7 +1870,7 @@ _TOOLS = (
         "name": "search_artist_sources",
         "description": (
             "Search the app's configured music sources (MusicBrainz, Apple "
-            "Music, Bandcamp, SoundCloud) for an artist by name or pasted "
+            "Music, Bandcamp, SoundCloud, Deezer) for an artist by name or pasted "
             "link, using the same search as the Artists page. Returns merged "
             "candidates with their IDs/URLs per source. Use it to find a "
             "missing profile link or a new artist to recommend, then call "
@@ -1718,7 +1885,7 @@ _TOOLS = (
                 "query": {"type": "string", "description": "Artist name, MBID or platform link."},
                 "sources": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud"]},
+                    "items": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"]},
                     "description": "Optional platform filter (default: all enabled sources).",
                 },
             },
@@ -1742,8 +1909,8 @@ _TOOLS = (
             "properties": {
                 "artist_id": {"type": "integer", "minimum": 1, "description": "Internal artist ID from list_artists."},
                 "artist_name": {"type": "string", "description": "The same artist's exact name from list_artists; the call is rejected if it doesn't match the ID."},
-                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud"]},
-                "identifier": {"type": "string", "description": "MBID, numeric Apple artist ID, Bandcamp profile URL/host, or SoundCloud permalink/URL."},
+                "source": {"type": "string", "enum": ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"]},
+                "identifier": {"type": "string", "description": "MBID, numeric Apple artist ID, Bandcamp profile URL/host, SoundCloud permalink/URL, or numeric Deezer artist ID/artist URL."},
             },
             "required": ["artist_id", "artist_name", "source", "identifier"],
         },
@@ -1794,6 +1961,7 @@ _TOOLS = (
                 "itunes_artist_id": {"type": "string", "description": "Optional numeric Apple Music artist ID."},
                 "bandcamp_url": {"type": "string", "description": "Optional Bandcamp profile URL or host."},
                 "soundcloud_permalink": {"type": "string", "description": "Optional SoundCloud permalink or profile URL."},
+                "deezer_id": {"type": "string", "description": "Optional numeric Deezer artist ID or Deezer artist URL; requires the Deezer source to be enabled."},
                 "disambiguation": {"type": "string", "description": "Optional short disambiguation text."},
             },
             "required": ["name"],

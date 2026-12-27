@@ -3,10 +3,9 @@
 Deterministic candidate generation (per artist, visible releases only) plus
 one batched LLM call per artist. The model only sees titles/types/dates/
 sources; verdicts are validated, the app always picks which copy to keep from
-the fixed source priority (MusicBrainz > iTunes > Bandcamp > SoundCloud,
-never hiding a copy the user restored), and every suggestion waits for an
-explicit user confirm in the Settings panel or a chat card before anything is
-hidden.
+the configured source priority (Settings > Dedup / Maintenance, never hiding
+a copy the user restored), and every suggestion waits for an explicit user
+confirm in the Settings panel or a chat card before anything is hidden.
 """
 from __future__ import annotations
 
@@ -48,7 +47,7 @@ Respond with STRICT JSON only — no prose, no markdown fences:
 {"pairs": [{"id": <int pair id>, "duplicate": <bool>, "reason": "<at most 15 words>", "confidence": <float 0..1>}]}
 
 Rules:
-- Only decide whether the two rows are the same release. Do NOT choose which copy to keep: the app always applies its fixed source priority (MusicBrainz > iTunes > Bandcamp > SoundCloud) and protects copies the user restored.
+- Only decide whether the two rows are the same release. Do NOT choose which copy to keep: the app always applies the user's configured source priority and protects copies the user restored.
 - When uncertain, answer duplicate=false.
 - Different remixers are different releases: "Song (A remix)" vs "Song (B remix)", a remix vs the original, a single remix vs a "Remixes" collection, or mismatched part/volume numbers (pt. 1 vs pt. 2) are all duplicate=false. The same remixer on both sides, or collaborator-only differences (feat./with/prod. by), do not by themselves make a pair different.
 - Different version cuts are different releases: extended vs plain, radio edit vs plain, acoustic vs plain, VIP/club/dub/instrumental/live vs plain. Only answer duplicate=true when the version qualifiers match.
@@ -424,7 +423,7 @@ def _coerce_id(value) -> int | None:
 
 
 def _fallback_keeper(pair: dict) -> dict:
-    """Source priority MusicBrainz > iTunes > Bandcamp > SoundCloud."""
+    """Return the higher-priority copy under the configured source priority."""
     return min(
         (pair["a"], pair["b"]),
         key=lambda r: (db.source_priority(r.get("source") or ""),
@@ -433,13 +432,14 @@ def _fallback_keeper(pair: dict) -> dict:
 
 
 def choose_direction(row_a: dict, row_b: dict) -> tuple[dict, dict] | None:
-    """Return (hide_row, keeper_row) using the app's fixed source priority.
+    """Return (hide_row, keeper_row) using the app's configured source priority.
 
-    Lower ``db.source_priority`` wins (MusicBrainz > iTunes > Bandcamp >
-    SoundCloud); ties keep the earlier row id. A copy the user explicitly
-    restored (``dedup_ignored``) is never hidden: if it would lose on priority,
-    the keeper/hide direction flips instead. Returns None when both copies are
-    restored or the two rows are not distinct releases of the same artist.
+    Lower ``db.source_priority`` wins under the user's settings (default
+    MusicBrainz > iTunes > Bandcamp > SoundCloud > Deezer); ties keep the
+    earlier row id. A copy the user explicitly restored (``dedup_ignored``)
+    is never hidden: if it would lose on priority, the keeper/hide direction
+    flips instead. Returns None when both copies are restored or the two rows
+    are not distinct releases of the same artist.
     """
     if not row_a or not row_b:
         return None
@@ -474,7 +474,8 @@ def _validate_verdict(verdict: dict, pair: dict) -> dict | None:
                                 pair["b"].get("title") or ""):
         return None
     # The model only judges whether the pair is a duplicate. Keeper/hide
-    # direction always comes from source priority (never the model's choice).
+    # direction always comes from the configured source priority (never the
+    # model's choice).
     direction = choose_direction(pair["a"], pair["b"])
     if direction is None:
         return None

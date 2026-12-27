@@ -29,6 +29,7 @@ _SOURCE_LABELS = {
     "itunes": "Apple Music",
     "bandcamp": "Bandcamp",
     "soundcloud": "SoundCloud",
+    "deezer": "Deezer",
 }
 
 
@@ -80,6 +81,10 @@ def _event_url(row: dict) -> str:
         collection_id = row.get("itunes_collection_id")
         if collection_id:
             return f"https://music.apple.com/us/album/{collection_id}"
+    if source == "deezer":
+        album_id = str(row.get("deezer_album_id") or "").strip()
+        if album_id.isdigit():
+            return f"https://www.deezer.com/album/{album_id}"
     return ""
 
 

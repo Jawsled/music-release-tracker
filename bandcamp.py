@@ -646,6 +646,7 @@ async def get_artist_releases(
             "bandcamp_item_id": item_id,
             "bandcamp_item_type": item_type,
             "track_titles": track_titles,
+            "track_count": 1 if item_type == "track" else (len(track_titles) or None),
             "credits": [],
         })
 

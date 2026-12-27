@@ -9,8 +9,8 @@ let activeTypeFilters = [...ALL_RELEASE_TYPES];  // multi-select release types (
 let activeFeedQuery = "";        // free-text search (title or artist)
 let activeWhenFilter = "";       // "" | "upcoming" | "month"
 let activeSort = "date";         // "date" | "recent" | "artist"
-let activeSourceFilter = "";     // "" | "musicbrainz" | "itunes" | "bandcamp" | "soundcloud"
-const ALL_SOURCES = ["musicbrainz", "itunes", "bandcamp", "soundcloud"];
+let activeSourceFilter = "";     // "" | "musicbrainz" | "itunes" | "bandcamp" | "soundcloud" | "deezer"
+const ALL_SOURCES = ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"];
 const filterUnseen = document.getElementById("filter-unseen");
 const releaseList = document.getElementById("release-list");
 const unseenBadge = document.getElementById("unseen-badge");
@@ -439,8 +439,8 @@ const ACTIONS = {
   "retry-tracklist": el => {
     const item = el.closest(".release-item");
     if (!item) return;
-    delete tracklistCache[item.dataset.mbid];
-    delete tracklistSourceCache[item.dataset.mbid];
+    delete tracklistCache[releaseCacheKey(item)];
+    delete tracklistSourceCache[releaseCacheKey(item)];
     const section = item.querySelector(".tracklist-section");
     if (section) {
       section.classList.remove("expanded");
@@ -467,6 +467,8 @@ const ACTIONS = {
   "jump-to-artist": el => jumpToArtistFromSummary(el.dataset.artist),
   "remove-dedup-rule": el => removeDedupRule(Number(el.dataset.index)),
   "remove-explicit-map": el => removeExplicitMapRule(Number(el.dataset.index)),
+  "move-source-priority": el => moveSourcePriority(Number(el.dataset.index), Number(el.dataset.dir)),
+  "reset-source-priority": () => resetSourcePriority(),
   "search-link-source": () => searchLinkSource(),
 
   // Static UI from templates/index.html
@@ -495,6 +497,7 @@ const ACTIONS = {
   "view-new-results": () => viewNewResults(),
   "toggle-search-source-menu": () => toggleSearchSourceMenu(),
   "toggle-tracked-dropdown": () => toggleTrackedDropdown(),
+  "backfill-artist-sources": () => backfillArtistSources(),
   "backfill-artist-notes": () => backfillArtistNotes(),
   "export-artists": () => exportArtists(),
   "close-link-source-modal": () => closeLinkSourceModal(),
@@ -1603,6 +1606,7 @@ function sourceLabel(source) {
   if (source === "itunes") return "Apple Music";
   if (source === "bandcamp") return "Bandcamp";
   if (source === "soundcloud") return "SoundCloud";
+  if (source === "deezer") return "Deezer";
   return source || "";
 }
 
@@ -1652,7 +1656,12 @@ function hiddenReasonNote(r) {
 }
 
 function renderReleaseCard(r) {
-  const hasTracklist = r.release_type !== "Single";
+  // Albums/EPs always offer a tracklist. A Single only does when its source
+  // reports 2+ tracks: iTunes files collections of up to four songs as
+  // Singles, and those need the same expander as an EP. Unknown counts stay
+  // static so ordinary one-track Singles do not grow a useless button.
+  const trackCount = Number(r.track_count) || 0;
+  const hasTracklist = r.release_type !== "Single" || trackCount > 1;
   const expandable = hasTracklist;
   // The card is a plain container, not a button: it contains real buttons
   // and links, so making it role="button" would nest interactive elements.
@@ -1689,6 +1698,12 @@ function renderReleaseCard(r) {
   } else if (source === "bandcamp") {
     // Bandcamp: stored canonical album/track URL, else the artist profile.
     viewUrl = r.mb_url || (r.artist_bandcamp_url ? `https://${r.artist_bandcamp_url}` : `https://bandcamp.com/search?q=${encodeURIComponent(`${r.artist_name} ${r.title}`)}`);
+  } else if (source === "deezer") {
+    // Deezer: the backend stores the canonical album URL in mb_url and the
+    // numeric album ID in deezer_album_id.
+    viewUrl = r.mb_url || (r.deezer_album_id
+      ? `https://www.deezer.com/album/${encodeURIComponent(r.deezer_album_id)}`
+      : `https://www.deezer.com/search/album/${encodeURIComponent(r.title)}`);
   } else {
     // MusicBrainz default
     viewUrl = r.mb_url || `https://musicbrainz.org/release-group/${r.mbid}`;
@@ -1704,6 +1719,8 @@ function renderReleaseCard(r) {
   } else if (source === 'itunes' && r.artwork_url) {
     coverUrl = r.artwork_url;
   } else if (source === 'bandcamp' && r.artwork_url) {
+    coverUrl = r.artwork_url;
+  } else if (source === 'deezer' && r.artwork_url) {
     coverUrl = r.artwork_url;
   } else if (source === 'musicbrainz' && r.mbid) {
     coverUrl = `/api/covers/${encodeURIComponent(r.mbid)}`;
@@ -1775,7 +1792,7 @@ function renderReleaseCard(r) {
           </div>
         </div>
         <div class="release-actions">
-          <a class="release-source-link" href="${esc(viewUrl)}" target="_blank" rel="noopener" title="View on ${source === 'musicbrainz' ? 'MusicBrainz' : source === 'itunes' ? 'Apple Music' : source === 'bandcamp' ? 'Bandcamp' : 'SoundCloud'}">
+          <a class="release-source-link" href="${esc(viewUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(source)}">
             ${sourceBadge}
           </a>
           ${r.notified === 0 ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} title="Added since your last check — click to mark seen" aria-label="Mark ${esc(r.title)} as seen">UNSEEN</button>` : ""}
@@ -1794,6 +1811,14 @@ const tracklistCache = {};
 // duplicate's fuller list won).
 const tracklistSourceCache = {};
 const streamingCache = {};
+
+// Source-qualified key: numeric IDs can collide across sources (iTunes
+// collection IDs vs Deezer album IDs), so never cache by mbid alone.
+function releaseCacheKey(item) {
+  const source = item ? (item.dataset.source || "") : "";
+  const mbid = item ? (item.dataset.mbid || "") : "";
+  return `${source}:${mbid}`;
+}
 
 function setCardExpanded(item, kind, isExpanded) {
   if (!item) return;
@@ -1814,6 +1839,8 @@ function toggleTracklist(cardEl) {
   const item = cardEl.closest(".release-item");
   const section = item.querySelector(".tracklist-section");
   const releaseMbid = item.dataset.mbid;
+  const releaseSource = item.dataset.source || "";
+  const cacheKey = releaseCacheKey(item);
 
   const expanded = section.classList.contains("expanded");
 
@@ -1827,18 +1854,18 @@ function toggleTracklist(cardEl) {
   setCardExpanded(item, "track", true);
 
   // Check cache
-  if (tracklistCache[releaseMbid]) {
-    renderTracklist(section, tracklistCache[releaseMbid], tracklistSourceCache[releaseMbid]);
+  if (tracklistCache[cacheKey]) {
+    renderTracklist(section, tracklistCache[cacheKey], tracklistSourceCache[cacheKey]);
     return;
   }
 
   // Fetch tracks
   section.innerHTML = '<div class="tracklist-list"><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div></div>';
-  api(`/api/releases/${encodeURIComponent(releaseMbid)}/tracks`)
+  api(`/api/releases/${encodeURIComponent(releaseMbid)}/tracks?source=${encodeURIComponent(releaseSource)}`)
     .then(data => {
       const tracks = data.tracks;
-      tracklistCache[releaseMbid] = tracks;
-      tracklistSourceCache[releaseMbid] = data.tracklist_source || null;
+      tracklistCache[cacheKey] = tracks;
+      tracklistSourceCache[cacheKey] = data.tracklist_source || null;
       renderTracklist(section, tracks, data.tracklist_source || null);
     })
     .catch(() => {
@@ -1862,6 +1889,7 @@ function renderTracklist(container, tracks, viaSource) {
 
   const item = container.closest(".release-item");
   const mbid = item ? item.dataset.mbid : "";
+  const source = item ? (item.dataset.source || "") : "";
   // When the served list came from a dedup-hidden duplicate (e.g. the
   // MusicBrainz entry is still being filled in and Apple Music already
   // lists every track), say so next to the count.
@@ -1871,7 +1899,7 @@ function renderTracklist(container, tracks, viaSource) {
   container.innerHTML = html`
     <div class="tracklist-header">
       <span class="tracklist-title">Tracklist</span>
-      <span><span class="tracklist-count">${tracks.length} tracks${viaNote}</span> <button class="copy-tracklist-btn"${raw(dataAttrs({ action: "copy-tracklist", mbid: mbid }))} title="Copy track titles">Copy</button></span>
+      <span><span class="tracklist-count">${tracks.length} tracks${viaNote}</span> <button class="copy-tracklist-btn"${raw(dataAttrs({ action: "copy-tracklist", mbid: mbid, source: source }))} title="Copy track titles">Copy</button></span>
     </div>
     <div class="tracklist-list">
       ${tracks.map(t => {
@@ -1894,7 +1922,9 @@ function renderTracklist(container, tracks, viaSource) {
 }
 
 function copyTracklist(mbid, btn) {
-  const tracks = tracklistCache[mbid] || [];
+  const item = btn ? btn.closest(".release-item") : null;
+  const cacheKey = item ? releaseCacheKey(item) : `${(btn && btn.dataset.source) || ""}:${mbid}`;
+  const tracks = tracklistCache[cacheKey] || [];
   const text = tracks.map(t => `${t.number}. ${t.title}`).join("\n");
   navigator.clipboard.writeText(text).then(() => {
     const orig = btn.textContent;
@@ -1918,6 +1948,7 @@ function toggleStreaming(cardEl) {
   }
 
   const releaseMbid = item.dataset.mbid;
+  const streamingKey = releaseCacheKey(item);
   const expanded = section.classList.contains("expanded");
 
   if (expanded) {
@@ -1927,8 +1958,8 @@ function toggleStreaming(cardEl) {
   }
 
   // Check cache first
-  if (streamingCache[releaseMbid]) {
-    renderStreaming(section, streamingCache[releaseMbid]);
+  if (streamingCache[streamingKey]) {
+    renderStreaming(section, streamingCache[streamingKey]);
     section.classList.add("expanded");
     setCardExpanded(item, "stream", true);
     return;
@@ -1938,10 +1969,10 @@ function toggleStreaming(cardEl) {
   setCardExpanded(item, "stream", true);
   section.innerHTML = '<p class="tracklist-loading">Loading streaming links...</p>';
 
-  api(`/api/releases/${encodeURIComponent(releaseMbid)}/streaming`)
+  api(`/api/releases/${encodeURIComponent(releaseMbid)}/streaming?source=${encodeURIComponent(source)}`)
     .then(data => {
       const streaming = data.streaming || [];
-      streamingCache[releaseMbid] = streaming;
+      streamingCache[streamingKey] = streaming;
       renderStreaming(section, streaming);
     })
     .catch(() => {

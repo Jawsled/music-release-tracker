@@ -66,6 +66,7 @@ function openLinkSourceModal(artistId, artistName, source) {
     : source === "itunes" ? "Apple Music"
     : source === "bandcamp" ? "Bandcamp"
     : source === "soundcloud" ? "SoundCloud"
+    : source === "deezer" ? "Deezer"
     : "Source";
   linkSourceTitle.textContent = `Link ${label} for ${artistName}`;
   document.getElementById("link-source-hint").textContent =
@@ -73,6 +74,8 @@ function openLinkSourceModal(artistId, artistName, source) {
       ? "Paste a SoundCloud URL or permalink, then Search."
       : source === "bandcamp"
         ? "Paste a Bandcamp artist URL (artist.bandcamp.com), then Search. Bandcamp has no name search."
+        : source === "deezer"
+          ? `Showing matches for “${artistName}” — refine or paste a Deezer artist URL or numeric ID, then Search.`
         : source === "musicbrainz"
           ? `Showing matches for “${artistName}” — refine, or paste a MusicBrainz, Spotify, Tidal, Qobuz, Amazon Music or YouTube artist link, then Search.`
           : `Showing matches for “${artistName}” — refine or paste a link, then Search.`;
@@ -123,7 +126,8 @@ async function searchLinkSource(query) {
         source: currentLinkSource === "musicbrainz" ? "musicbrainz" :
                 currentLinkSource === "itunes" ? "itunes" :
                 currentLinkSource === "bandcamp" ? "bandcamp" :
-                currentLinkSource === "soundcloud" ? "soundcloud" : ""
+                currentLinkSource === "soundcloud" ? "soundcloud" :
+                currentLinkSource === "deezer" ? "deezer" : ""
       },
       allowError: true,
     });
@@ -183,6 +187,9 @@ async function linkSource(artist, btn, force = false) {
     } else if (currentLinkSource === "soundcloud" && artist.soundcloud_permalink) {
       sourceToLink = "soundcloud";
       idToLink = artist.soundcloud_permalink;
+    } else if (currentLinkSource === "deezer" && (artist.deezer_id || artist.deezer_url)) {
+      sourceToLink = "deezer";
+      idToLink = String(artist.deezer_id || artist.deezer_url);
     } else if (currentLinkSource === "both") {
       // Link both if available
       if (artist.mbid) {
@@ -214,15 +221,11 @@ async function linkSource(artist, btn, force = false) {
     };
     // Explicit link target: the tracked row the modal was opened from.
     // The backend links onto it directly instead of name-matching, so a
-    // SoundCloud display name ("Avicii Official") never spawns a new entry
-    // next to the tracked name ("Avicii").
-    if (sourceToLink === "soundcloud" && currentLinkArtistId != null) {
+    // SoundCloud, Bandcamp or Deezer display names never spawn a new entry
+    // next to the tracked name.
+    if (["soundcloud", "bandcamp", "deezer"].includes(sourceToLink) && currentLinkArtistId != null) {
       payload.artist_id = currentLinkArtistId;
-      if (force) payload.force = true;
-    }
-    if (sourceToLink === "bandcamp" && currentLinkArtistId != null) {
-      payload.artist_id = currentLinkArtistId;
-      if (artist.bandcamp_band_id) payload.bandcamp_band_id = artist.bandcamp_band_id;
+      if (sourceToLink === "bandcamp" && artist.bandcamp_band_id) payload.bandcamp_band_id = artist.bandcamp_band_id;
       if (force) payload.force = true;
     }
 

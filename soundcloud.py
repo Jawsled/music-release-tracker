@@ -646,6 +646,7 @@ def _track_to_release(track: dict) -> dict:
         "artwork_url": artwork or "",
         "soundcloud_track_id": str(track.get("id", "")),
         "credits": [],
+        "track_count": 1,
     }
 
 
@@ -742,6 +743,7 @@ def _playlist_to_release(
         "soundcloud_track_id": "",
         "credits": [],
         "track_titles": track_titles,
+        "track_count": track_count,
     }
 
 

@@ -121,11 +121,25 @@ function sourceIcon(source, size = 16) {
     musicbrainz: '/static/assets/musicbrainz.svg',
     itunes: '/static/assets/apple-music.svg',
     bandcamp: '/static/assets/bandcamp.svg',
-    soundcloud: '/static/assets/soundcloud.svg'
+    soundcloud: '/static/assets/soundcloud.svg',
+    deezer: '/static/assets/deezer.svg'
   };
   const src = icons[source];
   if (!src) return raw('');
   return raw(`<img src="${src}" alt="" class="source-icon-inline" style="width:${size}px;height:${size}px;">`);
+}
+
+// Deezer search results and tracked artists use the backend's numeric ID and
+// canonical profile URL. Build the profile URL when only the ID is present.
+function deezerArtistId(artist) {
+  const id = artist.deezer_id;
+  return id == null || id === "" ? "" : String(id).trim();
+}
+
+function deezerArtistUrl(artist) {
+  if (artist.deezer_url) return artist.deezer_url;
+  const id = deezerArtistId(artist);
+  return id ? `https://www.deezer.com/artist/${encodeURIComponent(id)}` : "";
 }
 
 // --- Monochrome UI icon helper (static/assets/*.svg) ---

@@ -25,6 +25,7 @@ import musicbrainz
 import itunes
 import soundcloud
 import bandcamp
+import deezer
 import artist_notes
 import assistant_tools
 import llm
@@ -202,9 +203,12 @@ async def lifespan(app: FastAPI):
     # an existing library is repaired without forcing a check on every boot.
     settings = db.get_all_settings()
     policy_stale = db.get_meta("dedup_policy_version") != str(DEDUP_POLICY_VERSION)
-    if settings.get("startup_dedup") == "1" or policy_stale:
+    priority_stale = _dedup_priority_stale()
+    if settings.get("startup_dedup") == "1" or policy_stale or priority_stale:
         if policy_stale:
             _add_log("INFO", "Applying updated duplicate rules...")
+        elif priority_stale:
+            _add_log("INFO", "Applying updated source priority...")
         else:
             _add_log("INFO", "Running startup duplicate check...")
         result = await _dedupe_releases()
@@ -225,6 +229,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_backfill_sc_tracklists())
     # Retroactively fetch canonical URLs for SoundCloud releases missing one
     asyncio.create_task(_backfill_sc_urls())
+    # Backfill missing platform links (and MB confirmation) for existing artists
+    _start_source_backfill(include_checked=False)
     # Refresh the artist JSON snapshot while the app stays open.
     artist_backup_task = asyncio.create_task(_periodic_artist_backup())
     release_day_task = asyncio.create_task(_periodic_release_day_webhook())
@@ -250,6 +256,14 @@ async def _startup_refresh():
     Mirrors the /api/check logic: one pass over all artists plus a single
     retry pass for transient failures. Progress lands in the Scan Logs.
     """
+    _scan_activity["active"] += 1
+    try:
+        await _startup_refresh_impl()
+    finally:
+        _scan_activity["active"] -= 1
+
+
+async def _startup_refresh_impl():
     artists = db.get_all_artists(include_archived=False)
     if not artists:
         return
@@ -331,8 +345,8 @@ class ArtistSearchRequest(BaseModel):
     sources: list[str] | None = None  # platform filter; None = every enabled source
 
 class ArtistAddRequest(BaseModel):
-    source: str  # "musicbrainz", "itunes", "soundcloud", or "bandcamp"
-    id: str  # mbid for musicbrainz, artistId for itunes, permalink for soundcloud, host for bandcamp
+    source: str  # musicbrainz, itunes, soundcloud, bandcamp, or deezer
+    id: str  # source ID, permalink, host, or Deezer artist ID/URL
     name: str
     disambiguation: str = ""
     artist_id: int | None = None  # explicit link target (link-source modal)
@@ -357,7 +371,41 @@ async def index(request: Request):
 
 @app.get("/api/artists")
 async def list_artists():
-    return db.get_all_artists()
+    artists = db.get_all_artists()
+    for artist in artists:
+        artist.update(_artist_link_confirmation_flags(artist))
+    return artists
+
+
+def _norm_soundcloud_slug(value) -> str:
+    return str(value or "").strip().strip("/").lower()
+
+
+def _norm_bandcamp_host(value) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    return (bandcamp.normalize_profile_url(text) or text.rstrip("/")).lower()
+
+
+def _artist_link_confirmation_flags(artist: dict) -> dict:
+    """Derive UI confirmation flags from stored MB link confirmations.
+
+    A source only counts as confirmed when its current stored link still
+    matches the value MusicBrainz confirmed, so manually changing or unlinking
+    a source automatically drops the checkmark.
+    """
+    confirmed = db.artist_confirmed_links(artist)
+    itunes = str(artist.get("itunes_artist_id") or "")
+    soundcloud = _norm_soundcloud_slug(artist.get("soundcloud_permalink"))
+    bandcamp_host = _norm_bandcamp_host(artist.get("bandcamp_url"))
+    deezer = str(artist.get("deezer_id") or "")
+    return {
+        "_confirmed_apple": bool(itunes) and itunes == confirmed.get("itunes", ""),
+        "_confirmed_sc": bool(soundcloud) and soundcloud == _norm_soundcloud_slug(confirmed.get("soundcloud")),
+        "_confirmed_bc": bool(bandcamp_host) and bandcamp_host == _norm_bandcamp_host(confirmed.get("bandcamp")),
+        "_confirmed_deezer": bool(deezer) and deezer == confirmed.get("deezer", ""),
+    }
 
 
 def _note_source_for_add(source: str, disambiguation: str) -> str:
@@ -366,7 +414,7 @@ def _note_source_for_add(source: str, disambiguation: str) -> str:
         return ""
     if source == "musicbrainz":
         return "mb"
-    if source in ("itunes", "bandcamp"):
+    if source in ("itunes", "bandcamp", "deezer"):
         return source
     return "manual"
 
@@ -594,6 +642,232 @@ async def _assistant_note_backfill_status(wait_seconds: int = 0) -> dict:
     }
 
 
+_source_backfill_state = {
+    "running": False,
+    "total": 0,
+    "processed": 0,
+    "filled": 0,
+    "links_added": 0,
+    "confirmed": 0,
+    "failed": 0,
+    "started_at": "",
+    "finished_at": "",
+}
+_source_backfill_task: asyncio.Task | None = None
+_source_backfill_scheduled: set[int] = set()
+
+MB_LINKS_CACHE_PREFIX = "mb_links:v2"
+
+
+def _source_backfill_snapshot() -> dict:
+    snapshot = dict(_source_backfill_state)
+    # Opportunistic per-artist checks run outside the bulk state machine; the
+    # UI polls this too so a just-added artist's confirmations refresh on its own.
+    snapshot["pending"] = len(_source_backfill_scheduled)
+    return snapshot
+
+
+def _artist_missing_source_links(artist: dict) -> bool:
+    return not (
+        artist.get("itunes_artist_id")
+        and artist.get("soundcloud_permalink")
+        and artist.get("bandcamp_url")
+        and artist.get("deezer_id")
+    )
+
+
+async def _fetch_artist_mb_links(mbid: str) -> dict:
+    return await cache.cached(
+        f"{MB_LINKS_CACHE_PREFIX}:{mbid}",
+        cache.TTL_MB_LINKS,
+        lambda: musicbrainz.get_artist_links(mbid),
+    )
+
+
+async def _backfill_artist_source_links(artist: dict) -> dict:
+    """Fill one artist's missing source links from MB artist URL relations.
+
+    Existing links are never overwritten. Any link whose current value matches
+    the MusicBrainz relation is recorded as confirmed so the tracked artist
+    row can show the MB checkmark. A link owned by another tracked artist is
+    skipped instead of creating a duplicate binding.
+    """
+    mbid = (artist.get("mbid") or "").strip()
+    if not mbid:
+        return {"links_added": 0, "confirmed": 0}
+    links = await _fetch_artist_mb_links(mbid)
+    links = links or {}
+
+    # Re-read after the network await: the user may have linked, unlinked or
+    # switched MusicBrainz while the request was in flight, and backfill must
+    # never overwrite those newer choices.
+    current_artist = db.get_artist_by_id(artist["id"])
+    if not current_artist or (current_artist.get("mbid") or "").strip() != mbid:
+        return {"links_added": 0, "confirmed": 0}
+    artist = current_artist
+
+    updates: dict = {}
+    added_sources: set[str] = set()
+    confirmed: dict[str, str] = {}
+
+    itunes = links.get("itunes_artist_id")
+    current_itunes = artist.get("itunes_artist_id")
+    if itunes:
+        itunes = int(itunes)
+        if not current_itunes:
+            owner = db.get_artist_by_itunes_id(itunes)
+            if not owner or owner["id"] == artist["id"]:
+                updates["itunes_artist_id"] = itunes
+                current_itunes = itunes
+                added_sources.add("itunes")
+        if current_itunes and str(current_itunes) == str(itunes):
+            confirmed["itunes"] = str(itunes)
+
+    soundcloud = _norm_soundcloud_slug(links.get("soundcloud_permalink"))
+    current_sc = _norm_soundcloud_slug(artist.get("soundcloud_permalink"))
+    if soundcloud:
+        if not current_sc:
+            owner = db.get_artist_by_soundcloud_permalink(soundcloud)
+            if not owner or owner["id"] == artist["id"]:
+                updates["soundcloud_permalink"] = soundcloud
+                current_sc = soundcloud
+                added_sources.add("soundcloud")
+        if current_sc == soundcloud:
+            confirmed["soundcloud"] = soundcloud
+
+    bandcamp_host = _norm_bandcamp_host(links.get("bandcamp_url"))
+    current_bc = _norm_bandcamp_host(artist.get("bandcamp_url"))
+    if bandcamp_host:
+        if not current_bc:
+            owner = db.get_artist_by_bandcamp_url(bandcamp_host)
+            if not owner or owner["id"] == artist["id"]:
+                updates["bandcamp_url"] = bandcamp_host
+                current_bc = bandcamp_host
+                added_sources.add("bandcamp")
+        if current_bc == bandcamp_host:
+            confirmed["bandcamp"] = bandcamp_host
+
+    deezer_id = links.get("deezer_id")
+    deezer_url = links.get("deezer_url") or (
+        f"https://www.deezer.com/artist/{deezer_id}" if deezer_id else ""
+    )
+    current_dz = artist.get("deezer_id")
+    if deezer_id:
+        deezer_id = int(deezer_id)
+        if not current_dz:
+            owner = db.get_artist_by_deezer_id(deezer_id)
+            if not owner or owner["id"] == artist["id"]:
+                updates["deezer_id"] = deezer_id
+                if deezer_url and not (artist.get("deezer_url") or "").strip():
+                    updates["deezer_url"] = deezer_url
+                current_dz = deezer_id
+                added_sources.add("deezer")
+        if current_dz and str(current_dz) == str(deezer_id):
+            confirmed["deezer"] = str(deezer_id)
+            if deezer_url and not (artist.get("deezer_url") or "").strip():
+                updates["deezer_url"] = deezer_url
+
+    db.set_artist_mb_links(artist["id"], updates, confirmed)
+    return {
+        "links_added": len(added_sources),
+        "confirmed": len(confirmed),
+    }
+
+
+async def _run_source_backfill(artists: list[dict]) -> None:
+    state = _source_backfill_state
+    sem = asyncio.Semaphore(4)
+
+    async def _one(artist: dict) -> None:
+        async with sem:
+            await _wait_for_scan_idle()
+            try:
+                result = await _backfill_artist_source_links(artist)
+            except Exception as e:
+                logger.warning(
+                    f"Source link backfill failed for {artist.get('name', '')}: {e}",
+                    extra={"detail": str(e)},
+                )
+                state["failed"] += 1
+                state["processed"] += 1
+                return
+        state["processed"] += 1
+        if result.get("links_added"):
+            state["filled"] += 1
+            state["links_added"] += result["links_added"]
+        state["confirmed"] += result.get("confirmed", 0)
+
+    try:
+        await asyncio.gather(*[_one(a) for a in artists])
+    finally:
+        state["running"] = False
+        state["finished_at"] = datetime.now(timezone.utc).isoformat()
+        _add_log(
+            "INFO",
+            f"Source link backfill: added {state['links_added']} link(s) to "
+            f"{state['filled']} artist(s), confirmed {state['confirmed']}, "
+            f"failed {state['failed']}",
+        )
+
+
+def _start_source_backfill(include_checked: bool = True) -> dict:
+    """Start the background source-link backfill if it is not running."""
+    global _source_backfill_task
+    if _source_backfill_state["running"]:
+        return _source_backfill_snapshot()
+    artists: list[dict] = []
+    for artist in db.get_all_artists():
+        if not (artist.get("mbid") or "").strip():
+            continue
+        checked = bool((artist.get("links_checked_at") or "").strip())
+        if not checked or (
+            include_checked and _artist_missing_source_links(artist)
+        ):
+            artists.append(artist)
+    now = datetime.now(timezone.utc).isoformat()
+    _source_backfill_state.update({
+        "running": bool(artists),
+        "total": len(artists),
+        "processed": 0,
+        "filled": 0,
+        "links_added": 0,
+        "confirmed": 0,
+        "failed": 0,
+        "started_at": now if artists else "",
+        "finished_at": "" if artists else now,
+    })
+    if artists:
+        _add_log("INFO", f"Backfilling source links for {len(artists)} artist(s)...")
+        _source_backfill_task = asyncio.create_task(_run_source_backfill(artists))
+    else:
+        _source_backfill_task = None
+    return _source_backfill_snapshot()
+
+
+async def _refresh_artist_source_links(artist_id: int) -> None:
+    try:
+        artist = db.get_artist_by_id(artist_id)
+        if not artist or not (artist.get("mbid") or "").strip():
+            return
+        await _wait_for_scan_idle()
+        await _backfill_artist_source_links(artist)
+    except Exception as e:
+        logger.debug(f"Opportunistic source backfill failed for {artist_id}: {e}")
+    finally:
+        _source_backfill_scheduled.discard(artist_id)
+
+
+def _schedule_source_backfill(artist_id: int) -> None:
+    """Opportunistically fill/confirm one artist's links after add/link."""
+    if artist_id in _source_backfill_scheduled:
+        return
+    _source_backfill_scheduled.add(artist_id)
+    try:
+        asyncio.create_task(_refresh_artist_source_links(artist_id))
+    except RuntimeError:
+        _source_backfill_scheduled.discard(artist_id)
+
+
 @app.post("/api/artists/search")
 async def search_artists(body: ArtistSearchRequest):
     """Search the selected platforms and merge matching names into one row.
@@ -699,10 +973,31 @@ async def search_artists(body: ArtistSearchRequest):
         link = await external_links.parse(query)
         return await _resolve_external_artist(link) if link else []
 
+    # Deezer URL pastes and explicitly requested numeric IDs resolve exactly.
+    parsed_query = urlparse(query.strip())
+    is_deezer_url = (
+        parsed_query.scheme in ("http", "https")
+        and (parsed_query.hostname or "").lower() in ("deezer.com", "www.deezer.com")
+    )
+    if is_deezer_url or (body.source == "deezer" and query.strip().isdigit()):
+        if "deezer" not in _enabled_sources():
+            return []
+        try:
+            artist = await deezer.resolve_artist(query)
+            if artist:
+                artist["id"] = artist["deezer_id"]
+                artist["source"] = "deezer"
+                artist["artistImageUrl"] = artist.get("picture", "")
+                artist["score"] = 100
+                return _mark_dz_tracked([artist])
+        except Exception as e:
+            logging.warning(f"Deezer artist resolution failed for '{query}': {e}")
+        return []
+
     # SoundCloud URL pastes resolve to the exact profile (unambiguous link).
     # Plain words / spaced names fall through to the combined search below,
     # which probes all selected platforms in parallel.
-    if body.source not in ("musicbrainz", "itunes", "bandcamp"):
+    if body.source not in ("musicbrainz", "itunes", "bandcamp", "deezer"):
         sc_url_match = _re.search(
             r'(?:www\.|m\.)?soundcloud\.com/([A-Za-z0-9._-]+)', query
         )
@@ -771,15 +1066,29 @@ async def search_artists(body: ArtistSearchRequest):
             import logging
             logging.warning(f"SoundCloud search failed for '{query}': {e}")
         return []
+    elif body.source == "deezer":
+        if "deezer" not in enabled:
+            return []
+        try:
+            results = await deezer.search_artists(query)
+        except Exception as e:
+            logging.warning(f"Deezer search failed for '{query}': {e}")
+            return []
+        for r in results:
+            r["id"] = r["deezer_id"]
+            r["source"] = "deezer"
+            r["artistImageUrl"] = r.get("picture", "")
+            r["score"] = 100
+        return _mark_dz_tracked(results)
     else:
         # Combined search across selected platforms (platform filter UI)
         # intersected with globally enabled sources. A bare permalink-like
         # word or spaced name also probes SoundCloud here instead of
         # short-circuiting it, so MB/iTunes results are never shadowed.
-        wanted = {s.lower() for s in (body.sources or ["musicbrainz", "itunes", "bandcamp", "soundcloud"])}
-        wanted &= {"musicbrainz", "itunes", "bandcamp", "soundcloud"}
+        wanted = {s.lower() for s in (body.sources or ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"])}
+        wanted &= {"musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"}
         if not wanted:
-            wanted = {"musicbrainz", "itunes", "bandcamp", "soundcloud"}
+            wanted = {"musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"}
         use = {s for s in wanted if s in enabled}
         if not use:
             return []
@@ -796,6 +1105,12 @@ async def search_artists(body: ArtistSearchRequest):
             except Exception:
                 return []
 
+        async def _search_dz():
+            try:
+                return await deezer.search_artists(query)
+            except Exception:
+                return []
+
         # MB-first: when the top MB hit exactly matches the query, its URL
         # relationships may already confirm the Apple Music ID / SoundCloud
         # profile — ground truth that makes the fuzzy iTunes text search and
@@ -806,6 +1121,7 @@ async def search_artists(body: ArtistSearchRequest):
         it_results: list = []
         sc_results: list = []
         bc_results: list = []
+        dz_results: list = []
         mb_confirmed: dict | None = None
         if "musicbrainz" in use:
             mb_results = await _search_mb()
@@ -814,7 +1130,7 @@ async def search_artists(body: ArtistSearchRequest):
                 if top.get("mbid") and _normalize_name(top.get("name", "")) == _normalize_name(query):
                     try:
                         links = await cache.cached(
-                            f"mb_links:{top['mbid']}",
+                            f"{MB_LINKS_CACHE_PREFIX}:{top['mbid']}",
                             cache.TTL_MB_LINKS,
                             lambda: musicbrainz.get_artist_links(top["mbid"]),
                         )
@@ -824,6 +1140,7 @@ async def search_artists(body: ArtistSearchRequest):
                         links.get("itunes_artist_id")
                         or links.get("soundcloud_permalink")
                         or links.get("bandcamp_url")
+                        or links.get("deezer_id")
                     ):
                         mb_confirmed = {
                             "mbid": top["mbid"],
@@ -831,6 +1148,8 @@ async def search_artists(body: ArtistSearchRequest):
                             "itunes_artist_id": links.get("itunes_artist_id"),
                             "soundcloud_permalink": links.get("soundcloud_permalink"),
                             "bandcamp_url": links.get("bandcamp_url"),
+                            "deezer_id": links.get("deezer_id"),
+                            "deezer_url": links.get("deezer_url"),
                             "streaming": links.get("streaming") or [],
                         }
 
@@ -842,12 +1161,15 @@ async def search_artists(body: ArtistSearchRequest):
             coros["bandcamp"] = _search_bc()
         if "soundcloud" in use and not (mb_confirmed and mb_confirmed.get("soundcloud_permalink")):
             coros["soundcloud"] = _search_sc()
+        if "deezer" in use and not (mb_confirmed and mb_confirmed.get("deezer_id")):
+            coros["deezer"] = _search_dz()
         if coros:
             gathered = await asyncio.gather(*coros.values())
             by_source = dict(zip(coros.keys(), gathered))
             it_results = by_source.get("itunes", [])
             bc_results = by_source.get("bandcamp", [])
             sc_results = by_source.get("soundcloud", [])
+            dz_results = by_source.get("deezer", [])
 
         # Build lookup maps by normalized name
         mb_by_name: dict[str, dict] = {}
@@ -871,6 +1193,10 @@ async def search_artists(body: ArtistSearchRequest):
             key = _normalize_name(r["name"])
             # First hit wins; the search endpoint ranks exact matches first
             bc_by_name.setdefault(key, r)
+
+        dz_by_name: dict[str, dict] = {}
+        for r in dz_results:
+            dz_by_name.setdefault(_normalize_name(r["name"]), r)
 
         def _add_source_tag(entry: dict, tag: str) -> None:
             parts = (entry.get("source") or "").split("+")
@@ -921,6 +1247,37 @@ async def search_artists(body: ArtistSearchRequest):
                     "score": r.get("score", 0),
                     "source": "itunes",
                     "artistImageUrl": r.get("artistImageUrl", ""),
+                }
+
+        for key, r in dz_by_name.items():
+            entry = merged.get(key)
+            if entry is not None:
+                entry["deezer_id"] = r.get("deezer_id")
+                entry["deezer_url"] = r.get("deezer_url")
+                _add_source_tag(entry, "dz")
+                if r.get("picture") and not entry.get("artistImageUrl"):
+                    entry["artistImageUrl"] = r["picture"]
+                entry["score"] = max(entry.get("score", 0), 100)
+                entry["nb_albums"] = r.get("nb_albums")
+                entry["nb_fans"] = r.get("nb_fans")
+            else:
+                merged[key] = {
+                    "name": r["name"],
+                    "mbid": "",
+                    "itunes_artist_id": None,
+                    "soundcloud_permalink": None,
+                    "bandcamp_url": None,
+                    "bandcamp_band_id": None,
+                    "deezer_id": r.get("deezer_id"),
+                    "deezer_url": r.get("deezer_url"),
+                    "disambiguation": "",
+                    "type": "",
+                    "country": "",
+                    "score": 100,
+                    "source": "deezer",
+                    "artistImageUrl": r.get("picture", ""),
+                    "nb_albums": r.get("nb_albums"),
+                    "nb_fans": r.get("nb_fans"),
                 }
 
         for key, r in sc_by_name.items():
@@ -997,6 +1354,13 @@ async def search_artists(body: ArtistSearchRequest):
                     entry["bandcamp_url"] = mb_confirmed["bandcamp_url"]
                     entry["_confirmed_bc"] = True
                     _add_source_tag(entry, "bc")
+                if mb_confirmed.get("deezer_id"):
+                    entry["deezer_id"] = mb_confirmed["deezer_id"]
+                    entry["deezer_url"] = mb_confirmed.get("deezer_url") or (
+                        f"https://www.deezer.com/artist/{mb_confirmed['deezer_id']}"
+                    )
+                    entry["_confirmed_deezer"] = True
+                    _add_source_tag(entry, "dz")
                 entry["_mb_streaming"] = mb_confirmed.get("streaming") or []
                 entry["_mb_enriched"] = True
 
@@ -1009,6 +1373,7 @@ async def search_artists(body: ArtistSearchRequest):
             r["existing_mbid"] = existing["mbid"] if existing else None
             r["existing_itunes_id"] = existing.get("itunes_artist_id") if existing else None
             r["existing_bandcamp_url"] = existing.get("bandcamp_url") if existing else None
+            r["existing_deezer_id"] = existing.get("deezer_id") if existing else None
             result.append(r)
 
         # Sort by score descending
@@ -1034,6 +1399,20 @@ def _mark_sc_tracked(results: list[dict]) -> list[dict]:
             r["already_tracked"] = True
             r["existing_mbid"] = existing.get("mbid", "")
             r["existing_itunes_id"] = existing.get("itunes_artist_id")
+        else:
+            r["already_tracked"] = False
+    return results
+
+
+def _mark_dz_tracked(results: list[dict]) -> list[dict]:
+    """Annotate Deezer results with the tracked artist that owns the profile."""
+    for r in results:
+        existing = db.get_artist_by_deezer_id(r.get("deezer_id"))
+        if existing:
+            r["already_tracked"] = True
+            r["existing_mbid"] = existing.get("mbid", "")
+            r["existing_itunes_id"] = existing.get("itunes_artist_id")
+            r["existing_deezer_id"] = existing.get("deezer_id")
         else:
             r["already_tracked"] = False
     return results
@@ -1079,6 +1458,8 @@ def _mb_row_from_artist(artist: dict) -> dict:
         "soundcloud_permalink": None,
         "bandcamp_url": None,
         "bandcamp_band_id": None,
+        "deezer_id": None,
+        "deezer_url": None,
         "disambiguation": artist.get("disambiguation", ""),
         "type": artist.get("type", ""),
         "country": artist.get("country", ""),
@@ -1095,7 +1476,7 @@ async def _enrich_mb_row(row: dict) -> dict:
         return row
     try:
         links = await cache.cached(
-            f"mb_links:{mbid}",
+            f"{MB_LINKS_CACHE_PREFIX}:{mbid}",
             cache.TTL_MB_LINKS,
             lambda: musicbrainz.get_artist_links(mbid),
         )
@@ -1112,7 +1493,17 @@ async def _enrich_mb_row(row: dict) -> dict:
     if links.get("bandcamp_url"):
         row["bandcamp_url"] = links["bandcamp_url"]
         row["_confirmed_bc"] = True
-    row["_mb_streaming"] = links.get("streaming") or []
+    if links.get("deezer_id"):
+        row["deezer_id"] = links["deezer_id"]
+        row["deezer_url"] = links.get("deezer_url") or (
+            f"https://www.deezer.com/artist/{links['deezer_id']}"
+        )
+        row["_confirmed_deezer"] = True
+    # Deezer is an explicit source integration, not an MB streaming fallback.
+    row["_mb_streaming"] = [
+        item for item in (links.get("streaming") or [])
+        if item.get("key") != "deezer"
+    ]
     row["_mb_enriched"] = True
     return row
 
@@ -1249,6 +1640,60 @@ async def itunes_album_count(artist_id: int = Query(...), country: str = Query("
     return {"artist_id": artist_id, "albums": albums, "capped": capped}
 
 
+def _deezer_release_fields(rel: dict) -> dict:
+    """Map a normalized Deezer album onto db.add_release's shared fields."""
+    album_id = rel.get("deezer_album_id")
+    titles = rel.get("track_titles")
+    if not isinstance(titles, list):
+        titles = [
+            str(track.get("title") or "").strip()
+            for track in (rel.get("tracklist") or [])
+            if isinstance(track, dict) and str(track.get("title") or "").strip()
+        ]
+    cleaned_titles = [
+        str(title).strip() for title in titles if str(title or "").strip()
+    ]
+    return {
+        "mbid": str(album_id or ""),
+        "deezer_album_id": album_id,
+        "track_titles": cleaned_titles,
+        "track_count": rel.get("nb_tracks") or len(cleaned_titles) or None,
+        "mb_url": rel.get("url") or (
+            f"https://www.deezer.com/album/{album_id}" if album_id else ""
+        ),
+    }
+
+
+async def _store_deezer_releases(artist_id: int, dz_artist: dict) -> int:
+    """Fetch and persist a Deezer artist catalog without changing dedup rules.
+
+    The catalog fetch happens before ``db.batch()`` so importing one artist
+    does not hold the process-wide batch lock across network I/O.
+    """
+    releases = await deezer.get_artist_albums(dz_artist["deezer_id"])
+    async with db.batch():
+        count = 0
+        for rel in releases:
+            fields = _deezer_release_fields(rel)
+            inserted = db.add_release(
+                mbid=fields["mbid"],
+                artist_id=artist_id,
+                title=rel["title"],
+                release_type=rel["type"],
+                release_date=rel.get("date", ""),
+                notified=1,
+                source="deezer",
+                deezer_album_id=fields["deezer_album_id"],
+                artwork_url=rel.get("artwork_url", ""),
+                mb_url=fields["mb_url"],
+                track_titles=fields["track_titles"],
+                track_count=fields["track_count"],
+            )
+            if inserted:
+                count += 1
+    return count
+
+
 @app.post("/api/artists")
 async def add_artist(body: ArtistAddRequest):
     """Add or link an artist.
@@ -1269,9 +1714,67 @@ async def add_artist(body: ArtistAddRequest):
     if body.source == "bandcamp" and body.id:
         body.id = bandcamp.normalize_profile_url(body.id) or body.id.strip().lower()
 
+    dz_identity = None
+    if body.source == "deezer":
+        if "deezer" not in _enabled_sources():
+            return {"status": "error", "message": "Deezer source is disabled"}
+        try:
+            dz_identity = await deezer.resolve_artist(body.id)
+        except Exception as e:
+            return {"status": "error", "message": f"Deezer artist lookup failed: {_error_message(e)}"}
+        if not dz_identity:
+            return {"status": "error", "message": "Invalid Deezer artist ID or URL"}
+        body.id = str(dz_identity["deezer_id"])
+        body.name = dz_identity.get("name") or body.name
+
     # Explicit link from the link-source modal. The user picked which tracked
     # row to link onto, so a platform display name that differs from the
     # tracked name must never spawn a new artist entry.
+    if body.source == "deezer" and body.artist_id is not None:
+        target = db.get_artist_by_id(body.artist_id)
+        if target is None:
+            return {"status": "error", "message": "Artist not found"}
+        owner = db.get_artist_by_deezer_id(dz_identity["deezer_id"])
+        if owner and owner["id"] == target["id"]:
+            return {"status": "already_exists", "artist": target}
+        if owner and owner["id"] != target["id"] and not body.force:
+            return {
+                "status": "conflict",
+                "message": f"already linked to {owner.get('name', '')}",
+                "conflicting_artist": {"id": owner["id"], "name": owner.get("name", "")},
+                "artist": target,
+            }
+        if owner and owner["id"] != target["id"]:
+            db.unlink_artist_deezer(owner["id"])
+            target = db.get_artist_by_id(body.artist_id)
+            if target is None:
+                return {"status": "error", "message": "Artist not found"}
+
+        current = target.get("deezer_id")
+        if current and current != dz_identity["deezer_id"]:
+            conn = db.get_db()
+            conn.execute(
+                "DELETE FROM releases WHERE artist_id = ? AND source = 'deezer'",
+                (target["id"],),
+            )
+            conn.commit()
+
+        artist = db.link_artist(
+            artist_id=target["id"],
+            mbid=target.get("mbid", ""),
+            itunes_artist_id=target.get("itunes_artist_id"),
+            soundcloud_permalink=target.get("soundcloud_permalink"),
+            bandcamp_url=target.get("bandcamp_url"),
+            bandcamp_band_id=target.get("bandcamp_band_id"),
+            deezer_id=dz_identity["deezer_id"],
+            deezer_url=dz_identity["deezer_url"],
+        )
+        count = await _store_deezer_releases(artist["id"], dz_identity)
+        await _dedupe_releases(artist_id=artist["id"])
+        _schedule_note_fill(artist["id"])
+        _schedule_source_backfill(artist["id"])
+        return {"status": "linked", "artist": artist, "releases_imported": count}
+
     if body.source == "bandcamp" and body.artist_id is not None:
         target = db.get_artist_by_id(body.artist_id)
         if target is None:
@@ -1350,12 +1853,14 @@ async def add_artist(body: ArtistAddRequest):
                     artwork_url=rel.get("artwork_url", ""),
                     mb_url=rel.get("url", ""),
                     track_titles=rel.get("track_titles") or [],
+                    track_count=rel.get("track_count"),
                 )
                 if inserted:
                     count += 1
 
-        await _dedupe_releases()
+        await _dedupe_releases(artist_id=artist["id"])
         _schedule_note_fill(artist["id"])
+        _schedule_source_backfill(artist["id"])
         return {"status": "linked", "artist": artist, "releases_imported": count}
 
     if body.source == "soundcloud" and body.artist_id is not None:
@@ -1419,12 +1924,14 @@ async def add_artist(body: ArtistAddRequest):
                     artwork_url=rel.get("artwork_url", ""),
                     mb_url=rel.get("url", ""),
                     track_titles=rel.get("track_titles") or [],
+                    track_count=rel.get("track_count"),
                 )
                 if inserted:
                     count += 1
 
-        await _dedupe_releases()
+        await _dedupe_releases(artist_id=artist["id"])
         _schedule_note_fill(artist["id"])
+        _schedule_source_backfill(artist["id"])
         return {"status": "linked", "artist": artist, "releases_imported": count}
 
     # Check if artist already exists by exact ID match
@@ -1437,6 +1944,8 @@ async def add_artist(body: ArtistAddRequest):
         existing_by_id = db.get_artist_by_soundcloud_permalink(body.id)
     elif body.source == "bandcamp":
         existing_by_id = db.get_artist_by_bandcamp_url(body.id)
+    elif body.source == "deezer":
+        existing_by_id = db.get_artist_by_deezer_id(dz_identity["deezer_id"])
 
     if existing_by_id:
         return {"status": "already_exists", "artist": existing_by_id}
@@ -1466,6 +1975,8 @@ async def add_artist(body: ArtistAddRequest):
                 owner = db.get_artist_by_soundcloud_permalink(body.id)
             elif body.source == "bandcamp" and body.id:
                 owner = db.get_artist_by_bandcamp_url(body.id)
+            elif body.source == "deezer" and body.id:
+                owner = db.get_artist_by_deezer_id(dz_identity["deezer_id"])
         except (ValueError, TypeError):
             owner = None
         if owner and owner["id"] != existing_by_name["id"]:
@@ -1493,6 +2004,15 @@ async def add_artist(body: ArtistAddRequest):
                     (existing_by_name["id"],),
                 )
                 conn.commit()
+        if body.source == "deezer":
+            current_dz = existing_by_name.get("deezer_id")
+            if current_dz and current_dz != dz_identity["deezer_id"]:
+                conn = db.get_db()
+                conn.execute(
+                    "DELETE FROM releases WHERE artist_id = ? AND source = 'deezer'",
+                    (existing_by_name["id"],),
+                )
+                conn.commit()
         artist = db.link_artist(
             artist_id=existing_by_name["id"],
             mbid=body.id if body.source == "musicbrainz" else existing_by_name.get("mbid", ""),
@@ -1500,93 +2020,127 @@ async def add_artist(body: ArtistAddRequest):
             soundcloud_permalink=body.id if body.source == "soundcloud" else existing_by_name.get("soundcloud_permalink"),
             bandcamp_url=bc_url,
             bandcamp_band_id=bc_band_id,
+            deezer_id=(
+                dz_identity["deezer_id"] if body.source == "deezer"
+                else existing_by_name.get("deezer_id")
+            ),
+            deezer_url=(
+                dz_identity["deezer_url"] if body.source == "deezer"
+                else existing_by_name.get("deezer_url")
+            ),
         )
 
-        # Import releases for the linked source
+        # Import releases for the linked source. Fetch outside db.batch() so
+        # the process-wide batch lock is never held across network I/O.
         count = 0
-        async with db.batch():
-            if body.source == "musicbrainz":
-                releases = await _get_artist_catalog(body.id)
-                for rel in releases:
-                    inserted = db.add_release(
-                        mbid=rel["mbid"],
-                        artist_id=artist["id"],
-                        title=rel["title"],
-                        release_type=rel["type"],
-                        release_date=rel["date"],
-                        notified=1,
-                        source="musicbrainz",
-                        mb_url=rel.get("url", ""),
-                        credits=json.dumps(rel.get("credits") or []),
-                    )
-                    if inserted:
-                        count += 1
-                # MB is authoritative: hide iTunes/Bandcamp/SoundCloud copies
-                # that share a title and release type with an MB entry.
-                db.hide_lower_priority_title_duplicates(artist["id"], "musicbrainz")
-            elif body.source == "itunes":
-                releases = await itunes.get_artist_releases(int(body.id), artist_name=body.name)
-                for rel in releases:
-                    inserted = db.add_release(
-                        mbid=str(rel["id"]),
-                        artist_id=artist["id"],
-                        title=rel["title"],
-                        release_type=rel["type"],
-                        release_date=rel.get("date", ""),
-                        notified=1,
-                        source="itunes",
-                        itunes_collection_id=str(rel["id"]),
-                        artwork_url=rel.get("artwork_url", ""),
-                    )
-                    if inserted:
-                        count += 1
-                # iTunes outranks SoundCloud: hide SC copies of these titles.
-                db.hide_lower_priority_title_duplicates(artist["id"], "itunes")
-            elif body.source == "soundcloud":
-                releases = await soundcloud.get_artist_releases(body.id)
-                # Store every fetched track/playlist; dedup runs after import.
-                for rel in releases:
-                    inserted = db.add_release(
-                        mbid=rel["mbid"],
-                        artist_id=artist["id"],
-                        title=rel["title"],
-                        release_type=rel["type"],
-                        release_date=rel.get("date", ""),
-                        notified=1,
-                        source="soundcloud",
-                        soundcloud_track_id=rel.get("soundcloud_track_id", ""),
-                        soundcloud_playlist_id=rel.get("soundcloud_playlist_id") or None,
-                        artwork_url=rel.get("artwork_url", ""),
-                        mb_url=rel.get("url", ""),
-                        track_titles=rel.get("track_titles") or [],
-                    )
-                    if inserted:
-                        count += 1
-            elif body.source == "bandcamp":
-                releases = await bandcamp.get_artist_releases(
-                    body.id,
-                    known_item_ids=db.get_artist_bandcamp_item_ids(artist["id"]),
-                    band_id=bc_band_id,
-                )
-                for rel in releases:
-                    inserted = db.add_release(
-                        mbid=rel["mbid"],
-                        artist_id=artist["id"],
-                        title=rel["title"],
-                        release_type=rel["type"],
-                        release_date=rel.get("date", ""),
-                        notified=1,
-                        source="bandcamp",
-                        bandcamp_item_id=rel.get("bandcamp_item_id"),
-                        bandcamp_item_type=rel.get("bandcamp_item_type"),
-                        artwork_url=rel.get("artwork_url", ""),
-                        mb_url=rel.get("url", ""),
-                        track_titles=rel.get("track_titles") or [],
-                    )
-                    if inserted:
-                        count += 1
+        releases = None
+        if body.source == "musicbrainz":
+            releases = await _get_artist_catalog(body.id)
+        elif body.source == "itunes":
+            releases = await itunes.get_artist_releases(int(body.id), artist_name=body.name)
+        elif body.source == "soundcloud":
+            releases = await soundcloud.get_artist_releases(body.id)
+        elif body.source == "bandcamp":
+            releases = await bandcamp.get_artist_releases(
+                body.id,
+                known_item_ids=db.get_artist_bandcamp_item_ids(artist["id"]),
+                band_id=bc_band_id,
+            )
+        elif body.source == "deezer":
+            count = await _store_deezer_releases(artist["id"], dz_identity)
 
-        await _dedupe_releases()
+        pending_tracklists: list[tuple[int, str]] = []
+        pending_tracklist_dates: dict[int, str] = {}
+        if releases is not None:
+            async with db.batch():
+                if body.source == "musicbrainz":
+                    for rel in releases:
+                        inserted = db.add_release(
+                            mbid=rel["mbid"],
+                            artist_id=artist["id"],
+                            title=rel["title"],
+                            release_type=rel["type"],
+                            release_date=rel["date"],
+                            notified=1,
+                            source="musicbrainz",
+                            mb_url=rel.get("url", ""),
+                            credits=json.dumps(rel.get("credits") or []),
+                            track_count=rel.get("track_count"),
+                        )
+                        if inserted:
+                            count += 1
+                            if rel["type"] in ("Album", "EP"):
+                                release_row = db.get_release_by_mbid(rel["mbid"], artist["id"])
+                                if release_row:
+                                    pending_tracklists.append((release_row["id"], rel["mbid"]))
+                                    pending_tracklist_dates[release_row["id"]] = rel.get("date", "")
+                    # Hide lower-priority copies named by the new MB rows.
+                    db.hide_lower_priority_title_duplicates(artist["id"], "musicbrainz")
+                elif body.source == "itunes":
+                    for rel in releases:
+                        inserted = db.add_release(
+                            mbid=str(rel["id"]),
+                            artist_id=artist["id"],
+                            title=rel["title"],
+                            release_type=rel["type"],
+                            release_date=rel.get("date", ""),
+                            notified=1,
+                            source="itunes",
+                            itunes_collection_id=str(rel["id"]),
+                            track_count=rel.get("track_count"),
+                            artwork_url=rel.get("artwork_url", ""),
+                        )
+                        if inserted:
+                            count += 1
+                    # Hide copies ranked below iTunes for these titles.
+                    db.hide_lower_priority_title_duplicates(artist["id"], "itunes")
+                elif body.source == "soundcloud":
+                    # Store every fetched track/playlist; dedup runs after import.
+                    for rel in releases:
+                        inserted = db.add_release(
+                            mbid=rel["mbid"],
+                            artist_id=artist["id"],
+                            title=rel["title"],
+                            release_type=rel["type"],
+                            release_date=rel.get("date", ""),
+                            notified=1,
+                            source="soundcloud",
+                            soundcloud_track_id=rel.get("soundcloud_track_id", ""),
+                            soundcloud_playlist_id=rel.get("soundcloud_playlist_id") or None,
+                            artwork_url=rel.get("artwork_url", ""),
+                            mb_url=rel.get("url", ""),
+                            track_titles=rel.get("track_titles") or [],
+                            track_count=rel.get("track_count"),
+                        )
+                        if inserted:
+                            count += 1
+                elif body.source == "bandcamp":
+                    for rel in releases:
+                        inserted = db.add_release(
+                            mbid=rel["mbid"],
+                            artist_id=artist["id"],
+                            title=rel["title"],
+                            release_type=rel["type"],
+                            release_date=rel.get("date", ""),
+                            notified=1,
+                            source="bandcamp",
+                            bandcamp_item_id=rel.get("bandcamp_item_id"),
+                            bandcamp_item_type=rel.get("bandcamp_item_type"),
+                            artwork_url=rel.get("artwork_url", ""),
+                            mb_url=rel.get("url", ""),
+                            track_titles=rel.get("track_titles") or [],
+                            track_count=rel.get("track_count"),
+                        )
+                        if inserted:
+                            count += 1
+            if body.source == "musicbrainz":
+                await _fetch_tracklists_parallel(
+                    pending_tracklists, body.id, pending_tracklist_dates
+                )
+
+        await _dedupe_releases(artist_id=artist["id"])
+        _schedule_note_fill(artist["id"])
+        _schedule_source_backfill(artist["id"])
         return {"status": "linked", "artist": artist, "releases_imported": count}
 
     # Create new artist entry
@@ -1604,105 +2158,123 @@ async def add_artist(body: ArtistAddRequest):
         soundcloud_permalink=body.id if body.source == "soundcloud" else None,
         bandcamp_url=bc_url,
         bandcamp_band_id=bc_band_id,
+        deezer_id=dz_identity["deezer_id"] if dz_identity else None,
+        deezer_url=dz_identity["deezer_url"] if dz_identity else None,
     )
 
-    # Import releases based on source
+    # Import releases based on source. Fetch outside db.batch() so the
+    # process-wide batch lock is never held across network I/O.
     count = 0
-    async with db.batch():
+    releases = None
+    if body.source == "musicbrainz":
+        releases = await _get_artist_catalog(body.id)
+    elif body.source == "itunes":
+        releases = await itunes.get_artist_releases(int(body.id), artist_name=body.name)
+    elif body.source == "soundcloud":
+        releases = await soundcloud.get_artist_releases(body.id)
+    elif body.source == "bandcamp":
+        releases = await bandcamp.get_artist_releases(
+            body.id,
+            known_item_ids=db.get_artist_bandcamp_item_ids(artist["id"]),
+            band_id=bc_band_id,
+        )
+    elif body.source == "deezer":
+        count = await _store_deezer_releases(artist["id"], dz_identity)
+
+    pending_tracklists: list[tuple[int, str]] = []
+    pending_tracklist_dates: dict[int, str] = {}
+    if releases is not None:
+        async with db.batch():
+            if body.source == "musicbrainz":
+                # (release row id, release-group mbid) for new albums/EPs —
+                # tracklists fetched in parallel after the loop instead of
+                # one awaited request per album.
+                for rel in releases:
+                    inserted = db.add_release(
+                        mbid=rel["mbid"],
+                        artist_id=artist["id"],
+                        title=rel["title"],
+                        release_type=rel["type"],
+                        release_date=rel["date"],
+                        notified=1,
+                        source="musicbrainz",
+                        mb_url=rel.get("url", ""),
+                        credits=json.dumps(rel.get("credits") or []),
+                        track_count=rel.get("track_count"),
+                    )
+                    if inserted:
+                        count += 1
+                        # Fetch and store tracklist for albums/EPs (used for SC dedup)
+                        if rel["type"] in ("Album", "EP"):
+                            release_row = db.get_release_by_mbid(rel["mbid"], artist["id"])
+                            if release_row:
+                                pending_tracklists.append((release_row["id"], rel["mbid"]))
+                                pending_tracklist_dates[release_row["id"]] = rel.get("date", "")
+                db.hide_lower_priority_title_duplicates(artist["id"], "musicbrainz")
+            elif body.source == "itunes":
+                for rel in releases:
+                    inserted = db.add_release(
+                        mbid=str(rel["id"]),
+                        artist_id=artist["id"],
+                        title=rel["title"],
+                        release_type=rel["type"],
+                        release_date=rel.get("date", ""),
+                        notified=1,
+                        source="itunes",
+                        itunes_collection_id=str(rel["id"]),
+                        track_count=rel.get("track_count"),
+                        artwork_url=rel.get("artwork_url", ""),
+                    )
+                    if inserted:
+                        count += 1
+                db.hide_lower_priority_title_duplicates(artist["id"], "itunes")
+            elif body.source == "soundcloud":
+                # Store every fetched track/playlist; dedup runs after import.
+                for rel in releases:
+                    inserted = db.add_release(
+                        mbid=rel["mbid"],
+                        artist_id=artist["id"],
+                        title=rel["title"],
+                        release_type=rel["type"],
+                        release_date=rel.get("date", ""),
+                        notified=1,
+                        source="soundcloud",
+                        soundcloud_track_id=rel.get("soundcloud_track_id", ""),
+                        soundcloud_playlist_id=rel.get("soundcloud_playlist_id") or None,
+                        artwork_url=rel.get("artwork_url", ""),
+                        mb_url=rel.get("url", ""),
+                        track_titles=rel.get("track_titles") or [],
+                        track_count=rel.get("track_count"),
+                    )
+                    if inserted:
+                        count += 1
+            elif body.source == "bandcamp":
+                for rel in releases:
+                    inserted = db.add_release(
+                        mbid=rel["mbid"],
+                        artist_id=artist["id"],
+                        title=rel["title"],
+                        release_type=rel["type"],
+                        release_date=rel.get("date", ""),
+                        notified=1,
+                        source="bandcamp",
+                        bandcamp_item_id=rel.get("bandcamp_item_id"),
+                        bandcamp_item_type=rel.get("bandcamp_item_type"),
+                        artwork_url=rel.get("artwork_url", ""),
+                        mb_url=rel.get("url", ""),
+                        track_titles=rel.get("track_titles") or [],
+                        track_count=rel.get("track_count"),
+                    )
+                    if inserted:
+                        count += 1
         if body.source == "musicbrainz":
-            releases = await _get_artist_catalog(body.id)
-            # (release row id, release-group mbid) for new albums/EPs —
-            # tracklists fetched in parallel after the loop instead of
-            # one awaited request per album.
-            pending_tracklists: list[tuple[int, str]] = []
-            pending_tracklist_dates: dict[int, str] = {}
-            for rel in releases:
-                inserted = db.add_release(
-                    mbid=rel["mbid"],
-                    artist_id=artist["id"],
-                    title=rel["title"],
-                    release_type=rel["type"],
-                    release_date=rel["date"],
-                    notified=1,
-                    source="musicbrainz",
-                    mb_url=rel.get("url", ""),
-                    credits=json.dumps(rel.get("credits") or []),
-                )
-                if inserted:
-                    count += 1
-                    # Fetch and store tracklist for albums/EPs (used for SC dedup)
-                    if rel["type"] in ("Album", "EP"):
-                        release_row = db.get_release_by_mbid(rel["mbid"], artist["id"])
-                        if release_row:
-                            pending_tracklists.append((release_row["id"], rel["mbid"]))
-                            pending_tracklist_dates[release_row["id"]] = rel.get("date", "")
             await _fetch_tracklists_parallel(
                 pending_tracklists, body.id, pending_tracklist_dates
             )
-            db.hide_lower_priority_title_duplicates(artist["id"], "musicbrainz")
-        elif body.source == "itunes":
-            releases = await itunes.get_artist_releases(int(body.id), artist_name=body.name)
-            for rel in releases:
-                inserted = db.add_release(
-                    mbid=str(rel["id"]),
-                    artist_id=artist["id"],
-                    title=rel["title"],
-                    release_type=rel["type"],
-                    release_date=rel.get("date", ""),
-                    notified=1,
-                    source="itunes",
-                    itunes_collection_id=str(rel["id"]),
-                    artwork_url=rel.get("artwork_url", ""),
-                )
-                if inserted:
-                    count += 1
-            db.hide_lower_priority_title_duplicates(artist["id"], "itunes")
-        elif body.source == "soundcloud":
-            releases = await soundcloud.get_artist_releases(body.id)
-            # Store every fetched track/playlist; dedup runs after import.
-            for rel in releases:
-                inserted = db.add_release(
-                    mbid=rel["mbid"],
-                    artist_id=artist["id"],
-                    title=rel["title"],
-                    release_type=rel["type"],
-                    release_date=rel.get("date", ""),
-                    notified=1,
-                    source="soundcloud",
-                    soundcloud_track_id=rel.get("soundcloud_track_id", ""),
-                    soundcloud_playlist_id=rel.get("soundcloud_playlist_id") or None,
-                    artwork_url=rel.get("artwork_url", ""),
-                    mb_url=rel.get("url", ""),
-                    track_titles=rel.get("track_titles") or [],
-                )
-                if inserted:
-                    count += 1
-        elif body.source == "bandcamp":
-            releases = await bandcamp.get_artist_releases(
-                body.id,
-                known_item_ids=db.get_artist_bandcamp_item_ids(artist["id"]),
-                band_id=bc_band_id,
-            )
-            for rel in releases:
-                inserted = db.add_release(
-                    mbid=rel["mbid"],
-                    artist_id=artist["id"],
-                    title=rel["title"],
-                    release_type=rel["type"],
-                    release_date=rel.get("date", ""),
-                    notified=1,
-                    source="bandcamp",
-                    bandcamp_item_id=rel.get("bandcamp_item_id"),
-                    bandcamp_item_type=rel.get("bandcamp_item_type"),
-                    artwork_url=rel.get("artwork_url", ""),
-                    mb_url=rel.get("url", ""),
-                    track_titles=rel.get("track_titles") or [],
-                )
-                if inserted:
-                    count += 1
 
-    await _dedupe_releases()
+    await _dedupe_releases(artist_id=artist["id"])
     _schedule_note_fill(artist["id"])
+    _schedule_source_backfill(artist["id"])
     return {"status": "added", "artist": artist, "releases_imported": count}
 
 
@@ -1716,7 +2288,7 @@ async def remove_artist(artist_id: int):
 async def unlink_artist_itunes(artist_id: int):
     artist = db.unlink_artist_itunes(artist_id)
     # A hidden complementary copy may now be the only version left.
-    await _dedupe_releases()
+    await _dedupe_releases(artist_id=artist_id)
     return {"status": "unlinked", "artist": artist}
 
 
@@ -1725,21 +2297,28 @@ async def unlink_artist_itunes(artist_id: int):
 async def unlink_artist_mb(artist_id: int):
     artist = db.unlink_artist_mb(artist_id)
     # iTunes/Bandcamp/SoundCloud copies hidden in favour of MB must fill back in.
-    await _dedupe_releases()
+    await _dedupe_releases(artist_id=artist_id)
     return {"status": "unlinked", "artist": artist}
 
 
 @app.post("/api/artists/{artist_id}/unlink-soundcloud")
 async def unlink_artist_soundcloud(artist_id: int):
     artist = db.unlink_artist_soundcloud(artist_id)
-    await _dedupe_releases()
+    await _dedupe_releases(artist_id=artist_id)
     return {"status": "unlinked", "artist": artist}
 
 
 @app.post("/api/artists/{artist_id}/unlink-bandcamp")
 async def unlink_artist_bandcamp(artist_id: int):
     artist = db.unlink_artist_bandcamp(artist_id)
-    await _dedupe_releases()
+    await _dedupe_releases(artist_id=artist_id)
+    return {"status": "unlinked", "artist": artist}
+
+
+@app.post("/api/artists/{artist_id}/unlink-deezer")
+async def unlink_artist_deezer(artist_id: int):
+    artist = db.unlink_artist_deezer(artist_id)
+    await _dedupe_releases(artist_id=artist_id)
     return {"status": "unlinked", "artist": artist}
 
 
@@ -1794,6 +2373,18 @@ async def get_backfill_artist_notes_status():
     return {"status": "ok", **_note_backfill_snapshot()}
 
 
+@app.post("/api/artists/backfill-sources")
+async def start_backfill_artist_sources():
+    """Fill missing platform links from MusicBrainz artist URL relations."""
+    return {"status": "ok", **_start_source_backfill(include_checked=True)}
+
+
+@app.get("/api/artists/backfill-sources")
+async def get_backfill_artist_sources_status():
+    """Progress of the background source-link backfill."""
+    return {"status": "ok", **_source_backfill_snapshot()}
+
+
 @app.get("/api/artists/export")
 async def export_artists():
     """Export tracked artists as a JSON file."""
@@ -1839,6 +2430,23 @@ async def import_artists(request: Request):
         soundcloud_permalink = entry.get("soundcloud_permalink")
         bandcamp_url = entry.get("bandcamp_url")
         bandcamp_band_id = entry.get("bandcamp_band_id")
+        deezer_id = entry.get("deezer_id")
+        deezer_url = entry.get("deezer_url")
+        raw_confirmed = entry.get("mb_confirmed_links")
+        if isinstance(raw_confirmed, str) and raw_confirmed.strip():
+            try:
+                raw_confirmed = json.loads(raw_confirmed)
+            except (TypeError, ValueError):
+                raw_confirmed = {}
+        mb_confirmed_links = {}
+        if isinstance(raw_confirmed, dict):
+            mb_confirmed_links = {
+                str(key): str(value)
+                for key, value in raw_confirmed.items()
+                if str(key) in ("itunes", "soundcloud", "bandcamp", "deezer")
+                and value not in (None, "")
+            }
+        links_checked_at = str(entry.get("links_checked_at") or "").strip()
         archived = bool(entry.get("archived", False))
         favorite = bool(entry.get("favorite", False))
         if bandcamp_url:
@@ -1854,6 +2462,18 @@ async def import_artists(request: Request):
                 itunes_artist_id = int(itunes_artist_id)
             except (ValueError, TypeError):
                 itunes_artist_id = None
+        if deezer_id not in (None, ""):
+            try:
+                deezer_id = int(deezer_id)
+            except (ValueError, TypeError):
+                deezer_id = None
+        else:
+            deezer_id = None
+        deezer_url = str(deezer_url).strip() if deezer_url else None
+        if deezer_url and not deezer_url.lower().startswith(("http://", "https://")):
+            deezer_url = None
+        if not deezer_id and deezer_url:
+            deezer_id = deezer.parse_artist_url(deezer_url)
         if not name:
             errors.append(f"Invalid entry (no name): {entry}")
             continue
@@ -1866,6 +2486,10 @@ async def import_artists(request: Request):
             existing = db.get_artist_by_soundcloud_permalink(soundcloud_permalink)
         if not existing and bandcamp_url:
             existing = db.get_artist_by_bandcamp_url(bandcamp_url)
+        if not existing and deezer_id:
+            existing = db.get_artist_by_deezer_id(deezer_id)
+        if not existing and deezer_url:
+            existing = db.get_artist_by_deezer_url(deezer_url)
         if existing:
             skipped += 1
             continue
@@ -1876,14 +2500,20 @@ async def import_artists(request: Request):
                 soundcloud_permalink=soundcloud_permalink,
                 bandcamp_url=bandcamp_url,
                 bandcamp_band_id=bandcamp_band_id,
+                deezer_id=deezer_id,
+                deezer_url=deezer_url,
                 archived=archived,
                 favorite=favorite,
                 note_source=note_source,
+                mb_confirmed_links=mb_confirmed_links,
+                links_checked_at=links_checked_at,
             )
             added += 1
         except Exception as e:
             errors.append(f"Failed to add {name}: {e}")
 
+    if added:
+        _start_source_backfill(include_checked=False)
     return {"status": "ok", "added": added, "skipped": skipped, "errors": errors}
 
 
@@ -1895,7 +2525,7 @@ FEED_PAGE_SIZE = 60
 FEED_PAGE_MAX = 200
 HIDDEN_REASONS = ("manual", "dedup_title", "dedup_track", "dedup_ai", "unknown")
 UNSEEN_BUCKETS = ("recent", "catalogue")
-RELEASE_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud")
+RELEASE_SOURCES = ("musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer")
 
 
 def _normalize_source_filter(value: str) -> str:
@@ -2540,6 +3170,11 @@ async def _fetch_source_tracks(release: dict, fallback_id: str) -> list[dict]:
         if not band_id:
             return []
         return await bandcamp.get_release_tracks(item_id, item_type, band_id)
+    if source == "deezer":
+        album_id = release.get("deezer_album_id") or fallback_id
+        if not album_id:
+            return []
+        return await deezer.get_album_tracks(album_id)
     # Pass the tracked artist's MBID so their own credit is filtered out
     # of per-track "feat." listings
     return await musicbrainz.get_release_tracks(
@@ -2579,7 +3214,7 @@ async def _duplicate_superset_tracks(
     rows = conn.execute(
         "SELECT id, source, title, release_type, release_date, artist_id, mbid, "
         "itunes_collection_id, soundcloud_track_id, soundcloud_playlist_id, "
-        "bandcamp_item_id, bandcamp_item_type "
+        "bandcamp_item_id, bandcamp_item_type, deezer_album_id "
         "FROM releases WHERE artist_id = ? AND is_visible = 0 "
         "AND hidden_reason IN (?, ?)",
         (release["artist_id"], db.HIDE_REASON_DEDUP_TITLE, db.HIDE_REASON_DEDUP_TRACK),
@@ -2626,11 +3261,12 @@ async def _duplicate_superset_tracks(
 
 
 @app.get("/api/releases/{release_id}/tracks")
-async def get_release_tracks(release_id: str):
+async def get_release_tracks(release_id: str, source: str = ""):
     """Fetch and return tracklist for a release.
 
-    Routes to the matching source API (MusicBrainz, iTunes, Bandcamp or
-    SoundCloud) based on the release source.
+    Routes to the matching source API (MusicBrainz, iTunes, Bandcamp,
+    SoundCloud or Deezer) based on the release source. ``source`` optionally
+    scopes the lookup when numeric IDs collide across sources.
     On upstream failure (e.g. MusicBrainz 503) returns an empty tracklist
     with an `error` message and a 502/503/504 status instead of raising.
 
@@ -2641,7 +3277,7 @@ async def get_release_tracks(release_id: str):
     release's own source list is served.
     """
     # Look up release to determine source and artist
-    release = db.get_release_by_id(release_id)
+    release = db.get_release_by_id(release_id, source or None)
     if not release:
         return {"mbid": release_id, "tracks": []}
 
@@ -2706,7 +3342,7 @@ async def get_release_tracks(release_id: str):
 
 
 @app.get("/api/releases/{release_id}/streaming")
-async def get_release_streaming(release_id: str):
+async def get_release_streaming(release_id: str, source: str = ""):
     """Fetch and return external streaming URLs for a release.
 
     Streaming links only exist in MusicBrainz's url-rels, so iTunes-sourced
@@ -2714,7 +3350,7 @@ async def get_release_streaming(release_id: str):
     On upstream failure (e.g. MusicBrainz 503) returns an empty list with
     an `error` message and a 502/503/504 status instead of raising.
     """
-    release = db.get_release_by_id(release_id)
+    release = db.get_release_by_id(release_id, source or None)
     if not release:
         return {"mbid": release_id, "streaming": []}
 
@@ -2724,6 +3360,8 @@ async def get_release_streaming(release_id: str):
     if source == "soundcloud":
         return {"mbid": release_id, "streaming": []}
     if source == "bandcamp":
+        return {"mbid": release_id, "streaming": []}
+    if source == "deezer":
         return {"mbid": release_id, "streaming": []}
 
     try:
@@ -2748,14 +3386,17 @@ async def get_mb_artist_links(mbid: str):
 
     Single MusicBrainz lookup (inc=url-rels), parsed once for two purposes:
       - streaming: full streaming-service link list for on-demand display.
-      - itunes_artist_id / soundcloud_permalink / bandcamp_url: ground truth
-        from the artist's official URL relationships. The frontend prefers
-        these over fuzzy name-based merges when rendering search badges.
+      - itunes_artist_id / soundcloud_permalink / bandcamp_url / deezer_id:
+        ground truth from the artist's official URL relationships. The
+        frontend prefers these over fuzzy name-based merges when rendering
+        search badges and tracked artist confirmation marks.
 
     Returns {"mbid": ..., "streaming": [...],
              "itunes_artist_id": int|None,
              "soundcloud_permalink": str|None,
-             "bandcamp_url": str|None}.
+             "bandcamp_url": str|None,
+             "deezer_id": int|None,
+             "deezer_url": str|None}.
     On upstream failure (e.g. MusicBrainz 503 after retries) returns empty
     links with an `error` message and a 502/503/504 status instead of
     raising (which previously surfaced as an ASGI exception / HTTP 500).
@@ -2766,10 +3407,11 @@ async def get_mb_artist_links(mbid: str):
         r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$', mbid or ""
     ):
         return {"mbid": mbid, "streaming": [],
-                "itunes_artist_id": None, "soundcloud_permalink": None}
+                "itunes_artist_id": None, "soundcloud_permalink": None,
+                "bandcamp_url": None, "deezer_id": None, "deezer_url": None}
     try:
         links = await cache.cached(
-            f"mb_links:{mbid}",
+            f"{MB_LINKS_CACHE_PREFIX}:{mbid}",
             cache.TTL_MB_LINKS,
             lambda: musicbrainz.get_artist_links(mbid),
         )
@@ -2780,7 +3422,7 @@ async def get_mb_artist_links(mbid: str):
             status_code=_upstream_error_status(e),
             content={"mbid": mbid, "streaming": [],
                      "itunes_artist_id": None, "soundcloud_permalink": None,
-                     "bandcamp_url": None,
+                     "bandcamp_url": None, "deezer_id": None, "deezer_url": None,
                      "error": msg},
         )
     return {"mbid": mbid, **links}
@@ -2809,6 +3451,16 @@ def _titles_match(a: str, b: str) -> bool:
 # hammer MusicBrainz/iTunes/Bandcamp/SoundCloud.
 SCAN_CONCURRENCY = 5
 
+# Number of scans (UI, startup, assistant) currently fetching/importing.
+# Background link/tracklist backfills poll this and pause while > 0 so they
+# do not consume the shared upstream request budget mid-scan.
+_scan_activity = {"active": 0}
+
+
+async def _wait_for_scan_idle(poll_seconds: float = 0.25) -> None:
+    while _scan_activity["active"] > 0:
+        await asyncio.sleep(poll_seconds)
+
 # Seconds during which a catalogue's last MusicBrainz probe is reused instead
 # of repeating it. Back-to-back scans (startup refresh after a manual scan, or
 # the retry pass at the end of a scan) would otherwise re-probe every artist
@@ -2820,7 +3472,9 @@ CATALOG_PROBE_REUSE = 300
 # entries are refetched instead of surviving until their TTL expires. v2:
 # release groups now store the earliest official release date across all
 # editions instead of whichever release the browse response returned first.
-MB_CATALOG_CACHE_VERSION = 3
+# v4: release groups also carry track_count from the release media, so
+# multi-track Singles can offer their tracklist.
+MB_CATALOG_CACHE_VERSION = 4
 
 
 async def _check_one_artist(artist: dict) -> tuple[list[tuple[int, str]], str]:
@@ -2852,11 +3506,14 @@ def _artist_sources(artist: dict) -> list[str]:
         sources.append("bandcamp")
     if artist.get("soundcloud_permalink") and "soundcloud" in enabled:
         sources.append("soundcloud")
+    if artist.get("deezer_id") and "deezer" in enabled:
+        sources.append("deezer")
     if sources:
         return sources
     # Artist has IDs but all of them are disabled -> fetch nothing
     if (artist.get("mbid") or artist.get("itunes_artist_id")
-            or artist.get("bandcamp_url") or artist.get("soundcloud_permalink")):
+            or artist.get("bandcamp_url") or artist.get("soundcloud_permalink")
+            or artist.get("deezer_id")):
         return []
     # Legacy row with no IDs at all: keep old default so callers no-op safely
     return enabled[:1] if enabled else ["musicbrainz"]
@@ -2916,6 +3573,11 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
     still visible after dedup. Raises on API/network failure so callers can
     decide to skip/retry.
 
+    Network fetches run outside ``db.batch()`` and an artist's sources are
+    fetched concurrently. The batch lock is process-wide, so waiting on a
+    source inside it serialized every concurrent artist check and defeated
+    SCAN_CONCURRENCY; it now wraps only the synchronous SQLite writes.
+
     All of one artist's writes land in a single transaction (batch()), so a
     mid-artist failure leaves no partial state behind. Every fetched release
     is stored; dedup runs afterwards to hide duplicate copies.
@@ -2924,25 +3586,92 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
     has_itunes = bool(artist.get("itunes_artist_id"))
     has_bc = bool(artist.get("bandcamp_url"))
     has_sc = bool(artist.get("soundcloud_permalink"))
+    has_dz = bool(artist.get("deezer_id"))
+    sources = _artist_sources(artist)
+
+    bc_band_id = artist.get("bandcamp_band_id")
+    bc_known_item_ids = (
+        db.get_artist_bandcamp_item_ids(artist["id"])
+        if "bandcamp" in sources and has_bc else set()
+    )
+    fetched: dict[str, object] = {}
+
+    async def fetch_source(source: str) -> None:
+        if source == "musicbrainz" and has_mb:
+            fetched[source] = await _get_artist_catalog(artist["mbid"])
+        elif source == "itunes" and has_itunes:
+            fetched[source] = await itunes.get_artist_releases(
+                artist["itunes_artist_id"], artist_name=artist["name"]
+            )
+        elif source == "bandcamp" and has_bc:
+            releases = await bandcamp.get_artist_releases(
+                artist["bandcamp_url"],
+                known_item_ids=bc_known_item_ids,
+                band_id=bc_band_id,
+            )
+            resolved_band_id = ""
+            if not bc_band_id:
+                # Legacy/imported rows (or MB-confirmed links) may have a
+                # URL but no numeric band id; persist it for tracklists.
+                resolved_band_id = (
+                    await _resolve_bandcamp_band_id(artist["bandcamp_url"]) or ""
+                )
+            fetched[source] = (releases, resolved_band_id)
+        elif source == "soundcloud" and has_sc:
+            fetched[source] = await soundcloud.get_artist_releases(
+                artist["soundcloud_permalink"]
+            )
+        elif source == "deezer" and has_dz:
+            fetched[source] = await deezer.get_artist_albums(artist["deezer_id"])
+
+    fetch_tasks = [asyncio.create_task(fetch_source(source)) for source in sources]
+    if fetch_tasks:
+        try:
+            done, pending = await asyncio.wait(
+                fetch_tasks, return_when=asyncio.FIRST_EXCEPTION
+            )
+        except asyncio.CancelledError:
+            for task in fetch_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*fetch_tasks, return_exceptions=True)
+            raise
+        error: BaseException | None = None
+        for task in fetch_tasks:
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    error = exc
+                    break
+        if error is not None:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise error
+        if pending:
+            await asyncio.gather(*pending)
 
     # Rows inserted/refreshed this pass, so the scan summary can drop copies
     # that dedup hid immediately afterwards.
     inserted_rows: list[tuple[int, str]] = []
     # (release row id, release-group mbid) for new albums/EPs whose
     # tracklists still need fetching — collected in the MusicBrainz branch,
-    # fetched in parallel right after it so the dedup pass that follows the
-    # import sees the tracklists too.
+    # fetched in parallel right after the writes so the dedup pass that
+    # follows the import sees the tracklists too.
     pending_tracklists: list[tuple[int, str]] = []
     # release row id -> release date, so fresh albums get the short
     # tracklist TTL and pick up MusicBrainz's gradual fills quickly.
     pending_tracklist_dates: dict[int, str] = {}
+    # Only synchronous DB writes happen inside db.batch(): a failure rolls
+    # this artist's writes back exactly as before without holding the lock
+    # across network waits.
     async with db.batch():
         mb_changed = False
         itunes_changed = False
-        for source in _artist_sources(artist):
+        for source in sources:
             if source == "musicbrainz" and has_mb:
-                releases = await _get_artist_catalog(artist["mbid"])
-                for rel in releases:
+                for rel in fetched["musicbrainz"]:
                     inserted = db.add_release(
                         mbid=rel["mbid"],
                         artist_id=artist["id"],
@@ -2953,6 +3682,7 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                         source="musicbrainz",
                         mb_url=rel.get("url", ""),
                         credits=json.dumps(rel.get("credits") or []),
+                        track_count=rel.get("track_count"),
                         return_id=True,
                     )
                     if inserted:
@@ -2965,21 +3695,11 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                             if release_row:
                                 pending_tracklists.append((release_row["id"], rel["mbid"]))
                                 pending_tracklist_dates[release_row["id"]] = rel.get("date", "")
-                # Fetch this pass's tracklists before the dedup pass that
-                # follows the import, so SoundCloud track duplicates are
-                # matched against them.
-                if pending_tracklists:
-                    await _fetch_tracklists_parallel(
-                        pending_tracklists, artist.get("mbid", ""), pending_tracklist_dates
-                    )
-                    pending_tracklists.clear()
-                # MB is authoritative: hide iTunes/Bandcamp/SoundCloud copies
-                # of the title+type pairs it just added or refreshed.
+                # Hide lower-priority copies named by the new MB rows.
                 if mb_changed:
                     db.hide_lower_priority_title_duplicates(artist["id"], "musicbrainz")
             elif source == "itunes" and has_itunes:
-                releases = await itunes.get_artist_releases(artist["itunes_artist_id"], artist_name=artist["name"])
-                for rel in releases:
+                for rel in fetched["itunes"]:
                     inserted = db.add_release(
                         mbid=str(rel["id"]),
                         artist_id=artist["id"],
@@ -2989,6 +3709,7 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                         notified=0,
                         source="itunes",
                         itunes_collection_id=str(rel["id"]),
+                        track_count=rel.get("track_count"),
                         artwork_url=rel.get("artwork_url", ""),
                         return_id=True,
                     )
@@ -2996,23 +3717,14 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
                         itunes_changed = True
-                # iTunes outranks SoundCloud: hide SC copies of these titles.
+                # Hide copies ranked below iTunes for these titles.
                 if itunes_changed:
                     db.hide_lower_priority_title_duplicates(artist["id"], "itunes")
             elif source == "bandcamp" and has_bc:
-                bc_band_id = artist.get("bandcamp_band_id")
-                releases = await bandcamp.get_artist_releases(
-                    artist["bandcamp_url"],
-                    known_item_ids=db.get_artist_bandcamp_item_ids(artist["id"]),
-                    band_id=bc_band_id,
-                )
-                if not bc_band_id:
-                    # Legacy/imported rows (or MB-confirmed links) may have a
-                    # URL but no numeric band id; persist it for tracklists.
-                    resolved = await _resolve_bandcamp_band_id(artist["bandcamp_url"])
-                    if resolved:
-                        db.set_artist_bandcamp_band_id(artist["id"], resolved)
-                        artist["bandcamp_band_id"] = resolved
+                releases, resolved_band_id = fetched["bandcamp"]
+                if not bc_band_id and resolved_band_id:
+                    db.set_artist_bandcamp_band_id(artist["id"], resolved_band_id)
+                    artist["bandcamp_band_id"] = resolved_band_id
                 for rel in releases:
                     inserted = db.add_release(
                         mbid=rel["mbid"],
@@ -3027,16 +3739,16 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                         artwork_url=rel.get("artwork_url", ""),
                         mb_url=rel.get("url", ""),
                         track_titles=rel.get("track_titles") or [],
+                        track_count=rel.get("track_count"),
                         return_id=True,
                     )
                     if inserted:
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
             elif source == "soundcloud" and has_sc:
-                releases = await soundcloud.get_artist_releases(artist["soundcloud_permalink"])
                 # Store every fetched track/playlist; dedup runs after the
                 # import and hides lower-priority copies.
-                for rel in releases:
+                for rel in fetched["soundcloud"]:
                     inserted = db.add_release(
                         mbid=rel["mbid"],
                         artist_id=artist["id"],
@@ -3050,17 +3762,47 @@ async def _fetch_artist_new_titles(artist: dict) -> list[tuple[int, str]]:
                         artwork_url=rel.get("artwork_url", ""),
                         mb_url=rel.get("url", ""),
                         track_titles=rel.get("track_titles") or [],
+                        track_count=rel.get("track_count"),
+                        return_id=True,
+                    )
+                    if inserted:
+                        if isinstance(inserted, int) and not isinstance(inserted, bool):
+                            inserted_rows.append((inserted, rel["title"]))
+            elif source == "deezer" and has_dz:
+                for rel in fetched["deezer"]:
+                    fields = _deezer_release_fields(rel)
+                    inserted = db.add_release(
+                        mbid=fields["mbid"],
+                        artist_id=artist["id"],
+                        title=rel["title"],
+                        release_type=rel["type"],
+                        release_date=rel.get("date", ""),
+                        notified=0,
+                        source="deezer",
+                        deezer_album_id=fields["deezer_album_id"],
+                        artwork_url=rel.get("artwork_url", ""),
+                        mb_url=fields["mb_url"],
+                        track_titles=fields["track_titles"],
+                        track_count=fields["track_count"],
                         return_id=True,
                     )
                     if inserted:
                         if isinstance(inserted, int) and not isinstance(inserted, bool):
                             inserted_rows.append((inserted, rel["title"]))
 
+    # Fetch this pass's MB tracklists before the dedup pass that follows the
+    # import, so SoundCloud track duplicates are matched against them.
+    if pending_tracklists:
+        await _fetch_tracklists_parallel(
+            pending_tracklists, artist.get("mbid", ""), pending_tracklist_dates
+        )
+
     if inserted_rows:
         # Everything fetched above is now registered. Run the shared dedup
-        # pass so MB > iTunes > Bandcamp > SoundCloud priority decides what
-        # stays visible.
-        await _dedupe_releases()
+        # pass so the configured source priority decides what stays visible.
+        # Scope it to this artist: groups are per-artist, and a
+        # full-library scan on every changed artist was pure redundant work.
+        await _dedupe_releases(artist_id=artist["id"])
         # Only report rows that are still visible. Duplicates registered
         # above and hidden by dedup must not look like new releases.
         visible_ids = db.get_visible_release_ids(
@@ -3200,6 +3942,22 @@ def _record_release_check_event(event: dict, run_id: int | None = None) -> None:
 
 
 async def _iter_check_events(
+    skip: int = 0,
+    artist_id: Optional[int] = None,
+    favorites: bool = False,
+    failed_ids: list[int] | None = None,
+):
+    _scan_activity["active"] += 1
+    try:
+        async for event in _iter_check_events_impl(
+            skip=skip, artist_id=artist_id, favorites=favorites, failed_ids=failed_ids
+        ):
+            yield event
+    finally:
+        _scan_activity["active"] -= 1
+
+
+async def _iter_check_events_impl(
     skip: int = 0,
     artist_id: Optional[int] = None,
     favorites: bool = False,
@@ -3705,6 +4463,9 @@ async def _assistant_search_artist_sources(query: str = "", sources=None) -> dic
             "itunes_artist_id": row.get("itunes_artist_id") or row.get("artistId"),
             "soundcloud_permalink": row.get("soundcloud_permalink", ""),
             "bandcamp_url": row.get("bandcamp_url", ""),
+            "bandcamp_band_id": row.get("bandcamp_band_id"),
+            "deezer_id": row.get("deezer_id"),
+            "deezer_url": row.get("deezer_url", ""),
             "disambiguation": row.get("disambiguation", ""),
             "country": row.get("country", ""),
             "type": row.get("type", ""),
@@ -4041,8 +4802,8 @@ def _assistant_system_prompt() -> str:
         "- propose_dedup_hide only creates a confirmation card; it hides "
         "nothing. The app ALWAYS chooses hide direction automatically and "
         "never hides a copy the user restored, so do not pick a keeper or "
-        "pass hide/keeper IDs, and do not mention priority rules in your "
-        "reply. Never auto-hide: nothing is hidden until the user clicks "
+        "pass hide/keeper IDs, and do not mention the configured source "
+        "priority order in your reply. Never auto-hide: nothing is hidden until the user clicks "
         "Confirm hide on the card (or in Settings -> Maintenance). Never "
         "claim a release was hidden unless a tool result confirms it.\n"
         "- You cannot confirm or dismiss dedup suggestions yourself: tell the "
@@ -4781,9 +5542,9 @@ async def save_settings(request: Request):
     if not isinstance(body, dict):
         return {"status": "error", "message": "Invalid request body"}
     for key, value in body.items():
-        # Dedup lists have dedicated endpoints (JSON); skip here to avoid
-        # storing a Python-repr string accidentally.
-        if key in ("dedup_ignores", "explicit_map"):
+        # Dedup lists/priority have dedicated endpoints (JSON); skip here to
+        # avoid storing a Python-repr string accidentally.
+        if key in ("dedup_ignores", "explicit_map", "source_priority"):
             continue
         # Secrets are write-only: a blank/absent value keeps the saved secret.
         if key in ("llm_api_key", "webhook_secret"):
@@ -4953,6 +5714,33 @@ async def put_explicit_map(request: Request):
     return {"status": "ok", "mappings": cleaned}
 
 
+@app.get("/api/settings/source-priority")
+async def get_source_priority():
+    """Return the configured dedup survivor order and the default."""
+    return {
+        "priority": db.get_source_priority(),
+        "defaults": db.DEFAULT_SOURCE_PRIORITY,
+    }
+
+
+@app.put("/api/settings/source-priority")
+async def put_source_priority(request: Request):
+    """Replace source priority and re-apply dedup immediately."""
+    try:
+        body = await request.json()
+    except Exception:
+        return {"status": "error", "message": "Invalid JSON request body"}
+    if not isinstance(body, dict):
+        return {"status": "error", "message": "Invalid request body"}
+    try:
+        cleaned = db.clean_source_priority(body.get("priority"))
+    except ValueError as exc:
+        return {"status": "error", "message": str(exc)}
+    db.set_source_priority(cleaned)
+    result = await _dedupe_releases()
+    return {"status": "ok", "priority": db.get_source_priority(), "dedupe": result}
+
+
 @app.post("/api/dedup")
 async def run_dedup():
     """Run deduplication manually on all existing releases."""
@@ -5060,9 +5848,9 @@ def _confirm_dedup_hide(
 
     Works for stored AI suggestions (``suggestion_id``) and assistant-proposed
     heuristic pairs (two release ids). The hide/keeper direction is always
-    recomputed from the app's fixed source priority; a stored suggestion that
-    points the other way is corrected, and a copy the user restored is never
-    hidden. Never hides a stale/invalid pair.
+    recomputed from the app's configured source priority; a stored suggestion
+    that points the other way is corrected, and a copy the user restored is
+    never hidden. Never hides a stale/invalid pair.
     """
     suggestion = None
     if suggestion_id is not None:
@@ -5405,12 +6193,25 @@ async def undo_dedup_proposal(body: DedupProposalUndoRequest):
 # Bump when grouping/visibility rules change. The lifespan compares this to a
 # meta row and runs one dedup pass on startup so existing libraries are
 # repaired even when the user has not enabled startup_dedup.
-DEDUP_POLICY_VERSION = 5
+DEDUP_POLICY_VERSION = 6
 
 # SoundCloud tracklist dedup treats a Single as an album track when it landed
 # within this many days of the album/EP. Default keeps the original ±1 day.
 DEFAULT_DEDUP_DATE_WINDOW = 1
 MAX_DEDUP_DATE_WINDOW = 30
+
+
+def _dedup_priority_stale() -> bool:
+    """Whether the stored source priority differs from the last global pass."""
+    current = db.get_source_priority()
+    raw = db.get_meta("dedup_priority_applied")
+    if not raw:
+        return current != db.DEFAULT_SOURCE_PRIORITY
+    try:
+        applied = json.loads(raw)
+    except (TypeError, ValueError):
+        return True
+    return applied != current
 
 
 def _dedup_date_window() -> int:
@@ -5423,8 +6224,154 @@ def _dedup_date_window() -> int:
     return max(0, min(days, MAX_DEDUP_DATE_WINDOW))
 
 
-async def _dedupe_releases() -> dict:
+def _reapply_dedup_ai_direction(artist_id: int | None) -> tuple[int, int]:
+    """Re-evaluate confirmed AI/card duplicate hides under current priority.
+
+    Only pairs whose releases are still present and are either visible,
+    ``dedup_ai``-hidden or ``dedup_title``-hidden are touched; manual and other
+    hidden rows are never changed. A flipped pair restores the new keeper (if
+    the AI pass hid it) and hides the old one as ``dedup_ai``. A keeper that
+    is currently hidden by the title pass is not restored here - that pass
+    decides it after AI pairs are settled - but an AI-hidden copy that now
+    outranks it is still restored. Confirmed suggestion directions are kept in
+    sync when possible. Returns (hidden, restored) counts.
+    """
+    hidden = 0
+    restored = 0
+    pairs: set[tuple[int, int]] = set()
+    suggestions_by_pair: dict[tuple[int, int], list[dict]] = {}
+
+    def _pair_key(a: int, b: int) -> tuple[int, int]:
+        return (a, b) if a < b else (b, a)
+
+    for decision in db.get_dedup_pair_decisions(artist_id):
+        if decision.get("decision") != db.DEDUP_PAIR_DECISION_CONFIRMED:
+            continue
+        if decision.get("origin") not in ("ai", "candidate_card"):
+            continue
+        a = int(decision["release_low"])
+        b = int(decision["release_high"])
+        if a != b:
+            pairs.add(_pair_key(a, b))
+
+    conn = db.get_db()
+    sql = "SELECT * FROM dedup_suggestions WHERE status = ?"
+    params: list = [db.DEDUP_SUGGESTION_CONFIRMED]
+    if artist_id is not None:
+        sql += " AND artist_id = ?"
+        params.append(int(artist_id))
+    for row in conn.execute(sql, params).fetchall():
+        suggestion = dict(row)
+        hide_id = int(suggestion["hide_release"])
+        keeper_id = int(suggestion["keeper_release"])
+        if hide_id == keeper_id:
+            continue
+        key = _pair_key(hide_id, keeper_id)
+        pairs.add(key)
+        suggestions_by_pair.setdefault(key, []).append(suggestion)
+
+    # Legacy/fallback: confirmed hides recorded only through the release row.
+    sql = (
+        "SELECT id, duplicate_of FROM releases "
+        "WHERE is_visible = 0 AND hidden_reason = ? "
+        "AND duplicate_of IS NOT NULL"
+    )
+    params = [db.HIDE_REASON_DEDUP_AI]
+    if artist_id is not None:
+        sql += " AND artist_id = ?"
+        params.append(int(artist_id))
+    for row in conn.execute(sql, params).fetchall():
+        hide_id = int(row["id"])
+        keeper_id = int(row["duplicate_of"])
+        if hide_id != keeper_id:
+            pairs.add(_pair_key(hide_id, keeper_id))
+
+    if not pairs:
+        return hidden, restored
+
+    def _state(row: dict) -> str | None:
+        """Classify a row for AI re-evaluation; None means off-limits."""
+        if row.get("is_visible") == 1:
+            return "visible"
+        if row.get("is_visible") != 0:
+            return None
+        reason = row.get("hidden_reason")
+        if reason == db.HIDE_REASON_DEDUP_AI:
+            return "dedup_ai"
+        if reason == db.HIDE_REASON_DEDUP_TITLE:
+            return "dedup_title"
+        return None
+
+    for low, high in sorted(pairs):
+        row_a = db.get_release_with_artist(low)
+        row_b = db.get_release_with_artist(high)
+        if not row_a or not row_b:
+            continue
+        if row_a.get("artist_id") != row_b.get("artist_id"):
+            continue
+        if artist_id is not None and row_a.get("artist_id") != artist_id:
+            continue
+        state_a = _state(row_a)
+        state_b = _state(row_b)
+        if state_a is None or state_b is None:
+            continue
+        direction = dedup_ai.choose_direction(row_a, row_b)
+        if direction is None:
+            continue
+        hide_row, keeper_row = direction
+        if hide_row["id"] == row_a["id"]:
+            hide_state, keeper_state = state_a, state_b
+        else:
+            hide_state, keeper_state = state_b, state_a
+
+        keeper_visible = keeper_state == "visible"
+        if keeper_state == "dedup_ai":
+            db.restore_dedup_release(keeper_row["id"])
+            keeper_visible = True
+            restored += 1
+        # A dedup_title-hidden keeper stays hidden: the title pass, which runs
+        # after this one, owns that decision.
+
+        if hide_state == "visible":
+            db.hide_release_as_duplicate(
+                hide_row["id"], db.HIDE_REASON_DEDUP_AI, keeper_row["id"]
+            )
+            hidden += 1
+        elif hide_state == "dedup_ai":
+            if hide_row.get("duplicate_of") != keeper_row["id"]:
+                db.hide_release_as_duplicate(
+                    hide_row["id"], db.HIDE_REASON_DEDUP_AI, keeper_row["id"]
+                )
+        elif keeper_visible:
+            # The confirmed AI loser is currently hidden as a title duplicate
+            # while its AI keeper is visible; re-tag it under the confirmed
+            # pair so the title pass no longer owns it (it ignores dedup_ai
+            # rows). If the keeper is also title-hidden both stay hidden until
+            # that pass restores whichever copy it favors.
+            db.hide_release_as_duplicate(
+                hide_row["id"], db.HIDE_REASON_DEDUP_AI, keeper_row["id"]
+            )
+
+        for suggestion in suggestions_by_pair.get((low, high), ()):
+            if (
+                suggestion["hide_release"] != hide_row["id"]
+                or suggestion["keeper_release"] != keeper_row["id"]
+            ):
+                # A reversed duplicate suggestion may already occupy the
+                # UNIQUE slot; the hidden state above is still correct.
+                db.update_dedup_suggestion_direction(
+                    suggestion["id"], hide_row["id"], keeper_row["id"]
+                )
+    return hidden, restored
+
+
+async def _dedupe_releases(artist_id: int | None = None) -> dict:
     """Hide duplicate releases and restore ones that no longer are.
+
+    Pass ``artist_id`` to scope both passes to one artist's rows. Group keys
+    and album-track matches are per-artist, so a scoped pass is equivalent
+    to the global one for that artist while avoiding a full-library scan on
+    every artist a scan imports.
 
     Releases are grouped by (artist_id, normalized title, release-type
     family): Album and EP share a family because iTunes and SoundCloud often
@@ -5432,11 +6379,14 @@ async def _dedupe_releases() -> dict:
     Other stay distinct, so a single and an album that share a title never
     match. Same-source album/EP rows remain distinct; only a cross-source
     album-vs-EP pair counts as a duplicate. Within a group the
-    highest-priority copy survives — MusicBrainz, then iTunes, then
-    Bandcamp, then SoundCloud — and the rest are hidden. Hidden rows carry ``hidden_reason``
-    so a later pass can tell dedup hides apart from manual ones, and rows
-    this pass hid earlier but that no longer duplicate anything are restored.
-    Titles that normalize to an empty string are ignored — they carry no
+    highest-priority copy survives under the configured source priority
+    (default MusicBrainz > iTunes > Bandcamp > SoundCloud > Deezer) and the
+    rest are hidden. Hidden rows carry ``hidden_reason`` so a later pass can
+    tell dedup hides apart from manual ones, and rows this pass hid earlier
+    but that no longer duplicate anything are restored. When source priority
+    changed since the last global pass, confirmed AI/card duplicate hides are
+    re-evaluated first so older auto-dedup results follow the current order.
+    Titles that normalize to an empty string are ignored - they carry no
     information and must never be grouped.
 
     A second pass hides SoundCloud Singles that are really album/EP tracks.
@@ -5448,7 +6398,7 @@ async def _dedupe_releases() -> dict:
     scan's open batch and a failure leaves no partial dedup state.
 
     Returns {"hidden": newly hidden count, "restored": restored count,
-    "total_hidden": all currently hidden releases}.
+    "total_hidden": hidden releases in scope}.
     """
     def _norm(title: str) -> str:
         return db.normalize_release_title(title)
@@ -5466,6 +6416,7 @@ async def _dedupe_releases() -> dict:
     hidden = 0
     restored = 0
     date_window = _dedup_date_window()
+    recheck_ai_priority = _dedup_priority_stale()
 
     def _apply_title_groups(release_rows) -> None:
         """One title+type-family duplicate pass over a snapshot of rows."""
@@ -5536,10 +6487,13 @@ async def _dedupe_releases() -> dict:
                         row["is_visible"] = 0
                         hidden += 1
                     else:
-                        # Already hidden as a duplicate; refresh the keeper.
-                        db.hide_release_as_duplicate(
-                            row["id"], db.HIDE_REASON_DEDUP_TITLE, keeper["id"]
-                        )
+                        # Already hidden as a duplicate; refresh the keeper
+                        # only when it actually changed.
+                        if (row["hidden_reason"] != db.HIDE_REASON_DEDUP_TITLE
+                                or row["duplicate_of"] != keeper["id"]):
+                            db.hide_release_as_duplicate(
+                                row["id"], db.HIDE_REASON_DEDUP_TITLE, keeper["id"]
+                            )
                     continue
 
                 if not row["is_visible"]:
@@ -5556,11 +6510,22 @@ async def _dedupe_releases() -> dict:
         conn = db.get_db()
 
         def _release_rows():
-            return conn.execute(
+            sql = (
                 "SELECT id, artist_id, title, release_type, source, is_visible, "
-                "hidden_reason, dedup_ignored "
-                "FROM releases ORDER BY artist_id, first_seen_at, id"
-            ).fetchall()
+                "hidden_reason, dedup_ignored, duplicate_of "
+                "FROM releases "
+            )
+            params: tuple = ()
+            if artist_id is not None:
+                sql += "WHERE artist_id = ? "
+                params = (artist_id,)
+            sql += "ORDER BY artist_id, first_seen_at, id"
+            return conn.execute(sql, params).fetchall()
+
+        if recheck_ai_priority:
+            ai_hidden, ai_restored = _reapply_dedup_ai_direction(artist_id)
+            hidden += ai_hidden
+            restored += ai_restored
 
         _apply_title_groups(_release_rows())
 
@@ -5570,11 +6535,16 @@ async def _dedupe_releases() -> dict:
         # date window): SoundCloud imports every upload as a Single, so a track
         # uploaded on release day must not look like a standalone single, while
         # a single released earlier stays visible.
-        track_rows = conn.execute(
+        track_sql = (
             "SELECT id, artist_id, source, release_date, track_titles "
             "FROM releases WHERE track_titles != '' "
             "AND lower(release_type) IN ('album', 'ep')"
-        ).fetchall()
+        )
+        track_params: tuple = ()
+        if artist_id is not None:
+            track_sql += " AND artist_id = ?"
+            track_params = (artist_id,)
+        track_rows = conn.execute(track_sql, track_params).fetchall()
         album_tracks: dict[tuple[int, str], list[dict]] = {}
         for tr in track_rows:
             try:
@@ -5630,11 +6600,15 @@ async def _dedupe_releases() -> dict:
         # SoundCloud singles are eligible for track-list dedup: an album/EP
         # that happens to share a title with a track is a different release.
         restored_before_track = restored
-        for row in conn.execute(
-            "SELECT id, artist_id, title, release_type, release_date "
-            "FROM releases WHERE hidden_reason = ?",
-            (db.HIDE_REASON_DEDUP_TRACK,),
-        ).fetchall():
+        hidden_track_sql = (
+            "SELECT id, artist_id, title, release_type, release_date, duplicate_of "
+            "FROM releases WHERE hidden_reason = ?"
+        )
+        hidden_track_params: tuple = (db.HIDE_REASON_DEDUP_TRACK,)
+        if artist_id is not None:
+            hidden_track_sql += " AND artist_id = ?"
+            hidden_track_params = (db.HIDE_REASON_DEDUP_TRACK, artist_id)
+        for row in conn.execute(hidden_track_sql, hidden_track_params).fetchall():
             if db.normalize_release_type(row["release_type"]) != "single":
                 db.restore_dedup_release(row["id"])
                 restored += 1
@@ -5643,18 +6617,22 @@ async def _dedupe_releases() -> dict:
             if source is None:
                 db.restore_dedup_release(row["id"])
                 restored += 1
-            else:
+            elif row["duplicate_of"] != source["id"]:
                 db.hide_release_as_duplicate(
                     row["id"], db.HIDE_REASON_DEDUP_TRACK, source["id"]
                 )
 
         if album_tracks:
-            sc_rows = conn.execute(
+            sc_sql = (
                 "SELECT id, artist_id, title, release_date FROM releases "
                 "WHERE source = 'soundcloud' AND lower(release_type) = 'single' "
                 "AND is_visible = 1 AND dedup_ignored = 0"
-            ).fetchall()
-            for sr in sc_rows:
+            )
+            sc_params: tuple = ()
+            if artist_id is not None:
+                sc_sql += " AND artist_id = ?"
+                sc_params = (artist_id,)
+            for sr in conn.execute(sc_sql, sc_params).fetchall():
                 source = _track_duplicate(sr)
                 if source is not None:
                     db.hide_release_as_duplicate(
@@ -5668,9 +6646,21 @@ async def _dedupe_releases() -> dict:
             # contain visible twins.
             _apply_title_groups(_release_rows())
 
-        total_hidden = conn.execute(
-            "SELECT COUNT(*) AS c FROM releases WHERE is_visible = 0"
-        ).fetchone()["c"]
+        if artist_id is None:
+            total_hidden = conn.execute(
+                "SELECT COUNT(*) AS c FROM releases WHERE is_visible = 0"
+            ).fetchone()["c"]
+        else:
+            total_hidden = conn.execute(
+                "SELECT COUNT(*) AS c FROM releases "
+                "WHERE is_visible = 0 AND artist_id = ?",
+                (artist_id,),
+            ).fetchone()["c"]
+        if artist_id is None:
+            db.set_meta(
+                "dedup_priority_applied",
+                json.dumps(db.get_source_priority()),
+            )
 
     return {"hidden": hidden, "restored": restored, "total_hidden": total_hidden}
 
@@ -5703,6 +6693,9 @@ async def _backfill_tracklists():
 
     async def _fill_one(row) -> bool:
         async with sem:
+            # Yield to an active scan so background MB tracklist fills don't
+            # consume paced requests the scan itself is waiting on.
+            await _wait_for_scan_idle()
             try:
                 tracks = await cache.cached(
                     f"tracks:{row['id']}",
@@ -5765,6 +6758,7 @@ async def _backfill_sc_tracklists():
     async def _fill_artist(permalink: str, artist_rows) -> None:
         nonlocal filled
         async with sem:
+            await _wait_for_scan_idle()
             try:
                 releases = await soundcloud.get_artist_releases(permalink)
             except Exception:
@@ -5825,6 +6819,7 @@ async def _backfill_sc_urls():
 
     async def _fill_one(row) -> bool:
         async with sem:
+            await _wait_for_scan_idle()
             url = ""
             if row["soundcloud_playlist_id"]:
                 url = await soundcloud.get_playlist_permalink_url(row["soundcloud_playlist_id"])
@@ -5859,12 +6854,14 @@ async def _fetch_tracklists_parallel(pending: list[tuple[int, str]], artist_mbid
     the short tracklist TTL (see ``cache.tracks_ttl``); missing keys fall back
     to it. Failures are swallowed per release, exactly like the previous inline
     await; a failed fetch is retried by the startup backfill on next boot.
+    The network work happens without a ``db.batch()`` open, and the resulting
+    updates commit together afterwards.
     """
     if not pending:
         return
     sem = asyncio.Semaphore(_TRACKLIST_CONCURRENCY)
 
-    async def _fill(release_id: int, release_mbid: str, release_date: str = ""):
+    async def _fetch(release_id: int, release_mbid: str, release_date: str = ""):
         async with sem:
             try:
                 tracks = await cache.cached(
@@ -5873,14 +6870,21 @@ async def _fetch_tracklists_parallel(pending: list[tuple[int, str]], artist_mbid
                     lambda: musicbrainz.get_release_tracks(release_mbid, artist_mbid or ""),
                 )
             except Exception:
-                return
+                return None
             if tracks:
-                db.update_release_track_titles(release_id, [t["title"] for t in tracks])
+                return release_id, [t["title"] for t in tracks]
+            return None
 
-    await asyncio.gather(*(
-        _fill(rid, mbid, (dates or {}).get(rid, ""))
+    fetched = await asyncio.gather(*(
+        _fetch(rid, mbid, (dates or {}).get(rid, ""))
         for rid, mbid in pending
     ))
+    updates = [item for item in fetched if item]
+    if not updates:
+        return
+    async with db.batch():
+        for release_id, titles in updates:
+            db.update_release_track_titles(release_id, titles)
 
 
 # --- Source settings helper ---
@@ -5897,6 +6901,8 @@ def _enabled_sources() -> list[str]:
         sources.append("bandcamp")
     if settings.get("source_soundcloud", "1") == "1":
         sources.append("soundcloud")
+    if settings.get("source_deezer", "0") == "1":
+        sources.append("deezer")
     return sources
 
 

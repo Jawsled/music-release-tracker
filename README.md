@@ -1,18 +1,19 @@
 # Music Release Tracker
 
-Local-first web app that tracks new releases from MusicBrainz, iTunes, Bandcamp and SoundCloud: no account needed.
+Local-first web app that tracks new releases from MusicBrainz, iTunes, Bandcamp, SoundCloud and Deezer: no account needed.
 
 ![Theme](https://img.shields.io/badge/theme-dark-1a1a2e) ![Python](https://img.shields.io/badge/python-3.13%2B-bb86fc) ![License: MIT](https://img.shields.io/badge/license-MIT-03dac6)
 
 ## Features
 
-- **Search and add artists:** Search by name, or paste an MBID or a MusicBrainz, Apple Music, Spotify, Bandcamp or SoundCloud URL. Tidal, Qobuz, Amazon Music and YouTube links also resolve through MusicBrainz URL relationships. Preview before you add.
+- **Search and add artists:** Search by name, or paste an MBID or a MusicBrainz, Apple Music, Spotify, Deezer, Bandcamp or SoundCloud URL. Tidal, Qobuz, Amazon Music and YouTube links also resolve through MusicBrainz URL relationships. Preview before you add.
 - **Release feed:** Timeline of albums, EPs, singles and other releases. Search, filter by artist, type, date, unseen or hidden, and sort by date, recently added or artist.
-- **Tracklists and streaming links:** Tracklists (with durations and featured credits) for albums and EPs, plus streaming links from the MusicBrainz release page. Singles appearing on an album/EP tracklist get a `SINGLE` badge.
-- **Dedup:** Every enabled source is fetched, then duplicates are hidden instead of skipped. MusicBrainz wins over iTunes, Bandcamp and SoundCloud copies; album/EP are treated as one family. See [Hidden releases](#hidden-releases).
+- **Tracklists and streaming links:** Tracklists (with durations and featured credits) for albums, EPs and Singles with 2+ tracks (e.g. multi-song iTunes Singles), plus streaming links from the MusicBrainz release page. Deezer album/single metadata and tracklists are included when Deezer is enabled. Singles appearing on an album/EP tracklist get a `SINGLE` badge.
+- **Dedup:** Every enabled source is fetched, then duplicates are hidden instead of skipped. Your source priority decides which copy survives (default MusicBrainz > iTunes > Bandcamp > SoundCloud > Deezer); album/EP are treated as one family. Reorder sources in Settings > Dedup / Maintenance; changing priority re-checks old automatic duplicates. See [Hidden releases](#hidden-releases).
 - **New release checks:** "Check All Artists" scans tracked, non-archived artists and badges new finds `UNSEEN`. Checks can be paused, resumed, and logged to the Scan Logs panel.
 - **Sources and themes:** Toggle each source in Settings. Pick a built-in theme or edit colors in Custom.
 - **Settings layout:** Collapsible General, AI Assistant, Dedup / Maintenance, Calendar and Integrations sections keep preferences separate from the run/test controls in **Logs > Maintenance**.
+- **Source links and MB confirmation:** Tracking an artist fills missing Apple Music, Bandcamp, SoundCloud and Deezer links from MusicBrainz artist URL relationships. Existing links are never overwritten, and identifiers already linked to another tracked artist are skipped. Search suggestions, link-source choices and AI confirmation cards show a `✓ MB` marker when a suggested link is confirmed by MusicBrainz, giving reassurance before adding or linking. Missing links are checked automatically for new or never-checked artists, and **Fill missing links** rechecks the rest on demand.
 - **Artist notes:** Free-text notes per artist, with automatic backfill from MusicBrainz, Wikidata, Wikipedia and Bandcamp/SoundCloud data. Manual notes are never overwritten.
 - **AI assistant (optional):** A chat panel that can answer questions about your library, run note backfill and checks, and propose notes, links, new artists and duplicate hides for your approval. Needs your own OpenAI-compatible server.
 - **AI dedup suggestions (optional):** The model judges likely-duplicate pairs; the app picks the survivor by source priority and only proposes hiding the other. Nothing is auto-hidden.
@@ -58,10 +59,11 @@ When you first add an artist, existing releases are imported as already seen: on
 ### Artists
 
 - Search queries the enabled sources. Names matching across platforms merge into one row.
-- If search misses, paste an MBID or a full URL (MusicBrainz, Apple Music, Spotify, Bandcamp, SoundCloud). Tidal, Qobuz, Amazon Music and YouTube links resolve via MusicBrainz URL relationships.
+- If search misses, paste an MBID or a full URL (MusicBrainz, Apple Music, Spotify, Deezer, Bandcamp, SoundCloud). Tidal, Qobuz, Amazon Music and YouTube links resolve via MusicBrainz URL relationships.
 - Link or unlink sources for an already-tracked artist: unlinking removes that source's releases.
+- **Fill missing links** fills empty Apple Music, Bandcamp, SoundCloud and Deezer fields from MusicBrainz artist URL relationships (from the artist's own MusicBrainz page). Existing links, including manually linked ones, are never overwritten; a link that already belongs to another tracked artist is skipped. Startup checks artists that have never been checked, adding or linking an artist checks that artist in the background, and the button rechecks every MusicBrainz-linked artist still missing a source. Search suggestions, link-source choices and AI confirmation cards mark MB-confirmed links with `✓ MB`; unlinking or replacing a source clears its stored confirmation until MusicBrainz confirms the new value.
 - Archive inactive artists: archived artists stay in the library but are skipped by full scans.
-- Import/export artists as JSON: exports cover artists only, not releases or settings.
+- Import/export artists as JSON: exports cover artists only, not releases or settings. They include external source IDs, MusicBrainz link confirmations and the last link-check timestamp.
 
 ### Feed
 
@@ -69,7 +71,7 @@ When you first add an artist, existing releases are imported as already seen: on
 - **Filters:** Artist dropdown, release-type chips, title/artist search, Upcoming and This month toggles, sort by date, recently added or artist. Filters persist in localStorage and the URL hash.
 - **Check:** Checks the artists selected in the dropdown. Progress, failures and a summary appear in the popup.
 - **Unseen / hidden:** `UNSEEN` means newly added to the database, regardless of release date. The Hidden only filter lists manual hides and dedup hides, with the reason and an Unhide action.
-- **Tracklist and cover art:** Tracklists for anything but singles, with a copy button. Click a cover to download it at 500, 1000, 1500 or 2000 px (1000 preselected).
+- **Tracklist and cover art:** Tracklists for everything but one-track Singles, with a copy button. Multi-song Singles show the same Tracklist expander as albums/EPs. Click a cover to download it at 500, 1000, 1500 or 2000 px (1000 preselected).
 - **Calendar export:** The Calendar (.ics) link downloads upcoming visible releases matching the current filters. Only full `YYYY-MM-DD` dates become events.
 - **Keyboard:** `/` focuses search, `c` toggles the check popup, `1`/`2` switch to Feed/Artists, `?` lists shortcuts, `Esc` closes panels.
 
@@ -80,10 +82,12 @@ Hidden rows are never deleted. Each row records a `hidden_reason`:
 | `hidden_reason` | Meaning | Next dedup pass |
 | --- | --- | --- |
 | `manual` | You hid it from the feed. | Left alone. |
-| `dedup_title` | Another copy of the same title and type family survived (MusicBrainz > iTunes > Bandcamp > SoundCloud). | Restored if the duplicate disappears. |
+| `dedup_title` | Another copy of the same title and type family survived under the configured source priority (default MusicBrainz > iTunes > Bandcamp > SoundCloud > Deezer). | Restored if the duplicate disappears or priority now favors this copy. |
 | `dedup_track` | The single's title appears on an album/EP tracklist. MusicBrainz always matches; SoundCloud only within the configured date window (default ±1 day). | Restored if the tracklist entry or album disappears. |
-| `dedup_ai` | You confirmed an AI dedup suggestion. | Stays hidden until you unhide it. |
+| `dedup_ai` | You confirmed an AI or assistant-card duplicate hide. | Stays hidden until you unhide it; re-evaluated when source priority changes. |
 | `''` (empty) | Hidden by an older version, before reasons existed. | Left alone. |
+
+**Source priority:** Settings > Dedup / Maintenance lets you reorder sources (highest priority first). The order controls which copy survives title dedup and the hide direction of AI/assistant duplicate suggestions; unknown sources rank after all known sources, and sources omitted from a saved list are appended in default order. Saving a new order immediately re-runs global dedup: previously auto-hidden duplicates that now win are restored, the old copies are hidden under the same automatic reason, and manual hides as well as copies you restored (`dedup_ignored`) are never overridden.
 
 Unhiding any release marks it user-preferred (`dedup_ignored = 1`), so later dedup passes keep it visible. Hidden rows are excluded from the unseen count and `SINGLE` badge matching.
 
@@ -114,7 +118,7 @@ All AI features are off until configured. No new dependencies are needed; the ap
 
 - **Chat:** Suggested prompts cover recent-release summaries, possible duplicates, note backfill, weak-note review and new release checks. Tool activity shows live as the model works, then collapses into an Activity block.
 - **Note backfill:** With "Use AI to fill missing artist notes" on, the model is the last provider, after MusicBrainz, Wikidata, Wikipedia and Bandcamp/SoundCloud data. It receives compact identity facts (including more public search snippets when structured data is thin) and must drop promo and contact text. Generated notes follow the library's compact 20-60 character style (hard max 80). Only blank notes are filled. Results are cached by prompt version, Base URL, model and fact hash; each remaining missing artist reports a reason such as `llm_skip`, `llm_truncated`, `llm_rejected`, `no_facts` or `llm_disabled`.
-- **AI dedup:** Enable suggestions in Settings > Dedup / Maintenance, then use **Logs > Maintenance > Run AI Dedup**. Local heuristics pick candidate pairs (title similarity, dates within 7 days of each other — partial `YYYY`/`YYYY-MM` dates count as their whole period, so a few days of imprecision is allowed but never years apart — and album/EP family; max 10 per artist, 50 per run). The model judges each pair; the app picks the survivor by source priority (MusicBrainz > Apple Music > Bandcamp > SoundCloud). Suggestions can be reviewed as chat cards in the Assistant, with Confirm hide / Not a duplicate. Confirming re-validates the pair first. Dismissing (on an AI suggestion or a heuristic candidate card) records the pair as **Not a duplicate** so neither candidate nor AI runs suggest it again, and the model's own "not a duplicate" verdicts are remembered the same way. Nothing is auto-hidden.
+- **AI dedup:** Enable suggestions in Settings > Dedup / Maintenance, then use **Logs > Maintenance > Run AI Dedup**. Local heuristics pick candidate pairs (title similarity, dates within 7 days of each other - partial `YYYY`/`YYYY-MM` dates count as their whole period, so a few days of imprecision is allowed but never years apart - and album/EP family; max 10 per artist, 50 per run). The model judges each pair; the app picks the survivor by your configured source priority (default MusicBrainz > Apple Music > Bandcamp > SoundCloud > Deezer). Suggestions can be reviewed as chat cards in the Assistant, with Confirm hide / Not a duplicate. Confirming re-validates the pair first; if you change source priority later, confirmed hides are re-evaluated and keep the copy your current order favors (restored copies stay visible). Dismissing (on an AI suggestion or a heuristic candidate card) records the pair as **Not a duplicate** so neither candidate nor AI runs suggest it again, and the model's own "not a duplicate" verdicts are remembered the same way. Nothing is auto-hidden.
 
 ## Webhook notifications
 
@@ -163,6 +167,7 @@ Artist snapshots are written to `BACKUP/` before migrations run and every 24 hou
 - **MusicBrainz slowness:** Scans are slow due to global MusicBrainz rate limiting.
 - **iTunes quirks:** No release type (everything is `collectionType=Album`), so the app classifies by title suffixes. The free Search/Lookup API caps lookups at 200 collections and about 20 calls/min, so very large catalogs may be incomplete. iTunes has no follower counts, so search rows show album counts instead.
 - **Bandcamp quirks:** No official search API; the app uses the autocomplete endpoint behind its site search, capped at about 50 bands. Custom-domain stores cannot be resolved automatically; paste an `artist.bandcamp.com` URL or use a MusicBrainz URL relationship. Bandcamp has no EP type; albums are classified as albums unless the title says EP, and track items are singles.
+- **Deezer quirks:** Deezer is an opt-in keyless public API source. Catalogue pagination and release dates can include reissues and live recordings, so its scan results can differ from other sources.
 - **Near-duplicate titles:** Dedup can miss titles no rule covers. Fully censored words (`****`) are never mapped, by design.
 - **MusicBrainz credits:** Scans work at release-group level, so credited artists only appear when individual releases are fetched on demand for tracklists or streaming links.
 
@@ -174,12 +179,12 @@ Telegram support was dropped in a rewrite: use the built-in [webhook notificatio
 | --- | --- |
 | Backend | Python, FastAPI, SQLite |
 | Frontend | Vanilla HTML/CSS/JS (built-in and custom themes) |
-| Data sources | MusicBrainz, iTunes Search, Bandcamp and SoundCloud APIs. No API keys required. |
+| Data sources | MusicBrainz, iTunes Search, Bandcamp, SoundCloud and Deezer APIs. No API keys required. |
 
 ## Requirements
 
 - Python 3.13+
-- Internet connection (for MusicBrainz / iTunes / Bandcamp / SoundCloud APIs)
+- Internet connection (for MusicBrainz / iTunes / Bandcamp / SoundCloud / Deezer APIs)
 - Optional: a local (or hosted) OpenAI-compatible chat-completions server for the AI assistant, AI artist-note backfill and AI dedup suggestions
 
 > **Python 3.13 is the new minimum:** Bump any existing venv or conda environment to 3.13+ before running the app. An environment built with an older Python (e.g. 3.10 or 3.11) may install and appear to work, but it is not supported, and the launchers refuse to run on it. `run.py` and `run.pyw` detect a `.venv-run/` built with an older Python and rebuild it automatically. A conda environment must be upgraded by hand:

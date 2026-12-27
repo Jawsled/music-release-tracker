@@ -242,6 +242,10 @@ def _release_from_result(
     collection_name = r.get("collectionName", "")
     collection_type = r.get("collectionType", "")
     track_count = r.get("trackCount", 0)
+    try:
+        track_count = max(0, int(track_count or 0))
+    except (TypeError, ValueError):
+        track_count = 0
 
     # Determine release type with classification fallback
     release_type = ""
@@ -292,6 +296,9 @@ def _release_from_result(
         "artistName": r.get("artistName", ""),
         "url": r.get("collectionViewUrl"),
         "artwork_url": artwork_url,
+        # iTunes classifies collections of up to four tracks as Singles; a
+        # Single can therefore carry 2+ songs and needs a Tracklist button.
+        "track_count": track_count or None,
     }
 
 

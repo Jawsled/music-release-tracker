@@ -285,11 +285,12 @@ async function loadSettings() {
   try {
     const settings = await api("/api/settings");
     loadedSettings = settings;
-    // Default: MB/iTunes/SoundCloud enabled, Bandcamp opt-in (off), dedup off
+    // Default: MB/iTunes/SoundCloud enabled; Bandcamp and Deezer opt-in (off); dedup off
     document.getElementById("source-musicbrainz").checked = settings.source_musicbrainz !== "0";
     document.getElementById("source-itunes").checked = settings.source_itunes !== "0";
     document.getElementById("source-bandcamp").checked = settings.source_bandcamp === "1";
     document.getElementById("source-soundcloud").checked = settings.source_soundcloud !== "0";
+    document.getElementById("source-deezer").checked = settings.source_deezer === "1";
     document.getElementById("setting-startup-refresh").checked = settings.startup_refresh === "1";
     document.getElementById("setting-startup-dedup").checked = settings.startup_dedup === "1";
     document.getElementById("setting-startup-artist-all").checked = settings.startup_artist_filter !== "favorites";
@@ -346,6 +347,7 @@ async function loadSettings() {
     document.getElementById("source-itunes").checked = true;
     document.getElementById("source-bandcamp").checked = false;
     document.getElementById("source-soundcloud").checked = true;
+    document.getElementById("source-deezer").checked = false;
     document.getElementById("setting-startup-refresh").checked = false;
     document.getElementById("setting-startup-dedup").checked = false;
     document.getElementById("setting-startup-artist-all").checked = true;
@@ -375,6 +377,7 @@ async function loadSettings() {
   await loadThemeSettings(loadedSettings || undefined);
   loadDedupRules();
   loadExplicitMap();
+  loadSourcePriority();
   if (typeof loadAssistantStatus === "function") loadAssistantStatus();
 }
 
@@ -554,6 +557,107 @@ document.getElementById("explicit-clean-input").addEventListener("keydown", e =>
   if (e.key === "Enter") addExplicitMapRule();
 });
 
+// --- Source priority (dedup survivor order) ---
+const SOURCE_PRIORITY_LABELS = {
+  musicbrainz: "MusicBrainz",
+  itunes: "Apple Music",
+  bandcamp: "Bandcamp",
+  soundcloud: "SoundCloud",
+  deezer: "Deezer",
+};
+const SOURCE_PRIORITY_DEFAULTS = ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"];
+let _sourcePriority = [...SOURCE_PRIORITY_DEFAULTS];
+let _sourcePriorityDefaults = [...SOURCE_PRIORITY_DEFAULTS];
+let _sourcePrioritySaving = false;
+
+async function loadSourcePriority() {
+  try {
+    const data = await api("/api/settings/source-priority");
+    _sourcePriority = Array.isArray(data.priority) ? data.priority : [...SOURCE_PRIORITY_DEFAULTS];
+    _sourcePriorityDefaults = Array.isArray(data.defaults) ? data.defaults : [...SOURCE_PRIORITY_DEFAULTS];
+  } catch {
+    _sourcePriority = [...SOURCE_PRIORITY_DEFAULTS];
+    _sourcePriorityDefaults = [...SOURCE_PRIORITY_DEFAULTS];
+  }
+  renderSourcePriority();
+}
+
+function renderSourcePriority() {
+  const listEl = document.getElementById("source-priority-list");
+  if (!listEl) return;
+  const resetBtn = document.getElementById("source-priority-reset-btn");
+  if (resetBtn) resetBtn.disabled = _sourcePrioritySaving;
+  listEl.innerHTML = html`${_sourcePriority.map((source, i) => {
+    const label = SOURCE_PRIORITY_LABELS[source] || source;
+    const upDisabled = _sourcePrioritySaving || i === 0;
+    const downDisabled = _sourcePrioritySaving || i === _sourcePriority.length - 1;
+    return html`
+      <div class="priority-card" role="listitem">
+        <span class="priority-rank" aria-hidden="true">${i + 1}</span>
+        <span class="priority-name">${sourceIcon(source, 16)} ${label}</span>
+        <span class="priority-controls">
+          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: -1 }))} aria-label="Move ${label} up" title="Move up"${raw(upDisabled ? " disabled" : "")}>&uarr;</button>
+          <button type="button" class="priority-move"${raw(dataAttrs({ action: "move-source-priority", index: i, dir: 1 }))} aria-label="Move ${label} down" title="Move down"${raw(downDisabled ? " disabled" : "")}>&darr;</button>
+        </span>
+      </div>`;
+  })}`;
+}
+
+function setSourcePriorityStatus(text, kind) {
+  const statusEl = document.getElementById("source-priority-status");
+  if (!statusEl) return;
+  statusEl.textContent = text || "";
+  statusEl.className = kind ? `settings-status ${kind}` : "settings-status";
+}
+
+function moveSourcePriority(index, dir) {
+  if (_sourcePrioritySaving) return;
+  const target = index + dir;
+  if (index < 0 || index >= _sourcePriority.length) return;
+  if (target < 0 || target >= _sourcePriority.length) return;
+  const next = _sourcePriority.slice();
+  [next[index], next[target]] = [next[target], next[index]];
+  persistSourcePriority(next, "Saved");
+}
+
+function resetSourcePriority() {
+  if (_sourcePrioritySaving) return;
+  persistSourcePriority(_sourcePriorityDefaults.slice(), "Reset to default");
+}
+
+async function persistSourcePriority(nextOrder, statusMsg) {
+  if (_sourcePrioritySaving) return;
+  _sourcePriority = nextOrder.slice();
+  _sourcePrioritySaving = true;
+  renderSourcePriority();
+  setSourcePriorityStatus("Applying...", "");
+  try {
+    const data = await api("/api/settings/source-priority", {
+      method: "PUT",
+      json: { priority: _sourcePriority },
+    });
+    if (!data || data.status !== "ok") {
+      throw new Error((data && data.message) || "save failed");
+    }
+    _sourcePriority = Array.isArray(data.priority) ? data.priority : _sourcePriority;
+    _sourcePrioritySaving = false;
+    renderSourcePriority();
+    const dedupe = data.dedupe || {};
+    const detail = ` - hid ${dedupe.hidden || 0}, restored ${dedupe.restored || 0}`;
+    setSourcePriorityStatus((statusMsg || "Saved") + detail, "success");
+    clearTimeout(persistSourcePriority._t);
+    persistSourcePriority._t = setTimeout(() => setSourcePriorityStatus("", ""), 4000);
+    if (typeof loadReleases === "function") loadReleases();
+  } catch (err) {
+    _sourcePrioritySaving = false;
+    setSourcePriorityStatus(
+      (err && err.message) ? `Error saving priority: ${err.message}` : "Error saving priority",
+      "error"
+    );
+    await loadSourcePriority();
+  }
+}
+
 async function saveSettings(auto = false) {
   const dateWindowEl = document.getElementById("setting-dedup-date-window");
   const dateWindow = normalizeDedupDateWindow(dateWindowEl.value);
@@ -586,6 +690,7 @@ async function saveSettings(auto = false) {
     source_itunes: document.getElementById("source-itunes").checked ? "1" : "0",
     source_bandcamp: document.getElementById("source-bandcamp").checked ? "1" : "0",
     source_soundcloud: document.getElementById("source-soundcloud").checked ? "1" : "0",
+    source_deezer: document.getElementById("source-deezer").checked ? "1" : "0",
     startup_refresh: document.getElementById("setting-startup-refresh").checked ? "1" : "0",
     startup_dedup: document.getElementById("setting-startup-dedup").checked ? "1" : "0",
     startup_artist_filter: document.getElementById("setting-startup-artist-favorites").checked ? "favorites" : "all",

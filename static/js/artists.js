@@ -23,9 +23,9 @@ searchInput.addEventListener("input", () => {
 });
 
 // --- Enabled sources cache (mirrors Settings toggles) ---
-// Bandcamp is opt-in (default off); the others default on. Refreshed from
+// Bandcamp and Deezer are opt-in (default off); the others default on. Refreshed from
 // /api/settings whenever the artists list renders and after settings save.
-let _enabledSources = { musicbrainz: true, itunes: true, bandcamp: false, soundcloud: true };
+let _enabledSources = { musicbrainz: true, itunes: true, bandcamp: false, soundcloud: true, deezer: false };
 
 async function refreshEnabledSources() {
   try {
@@ -35,9 +35,10 @@ async function refreshEnabledSources() {
       itunes: s.source_itunes !== "0",
       bandcamp: s.source_bandcamp === "1",
       soundcloud: s.source_soundcloud !== "0",
+      deezer: s.source_deezer === "1",
     };
   } catch {
-    _enabledSources = { musicbrainz: true, itunes: true, bandcamp: false, soundcloud: true };
+    _enabledSources = { musicbrainz: true, itunes: true, bandcamp: false, soundcloud: true, deezer: false };
   }
   if (typeof syncSearchSourceMenu === "function") syncSearchSourceMenu();
   return _enabledSources;
@@ -58,13 +59,17 @@ function searchResultPills(a) {
   const appleTitle = a._confirmed_apple ? ' title="Apple Music ID confirmed via MusicBrainz relationships"' : '';
   const scTitle = a._confirmed_sc ? ' title="SoundCloud profile confirmed via MusicBrainz relationships"' : '';
   const bcTitle = a._confirmed_bc ? ' title="Bandcamp profile confirmed via MusicBrainz relationships"' : '';
+  const dzTitle = a._confirmed_deezer ? ' title="Deezer profile confirmed via MusicBrainz relationships"' : '';
   if (a.source === 'soundcloud' && a.soundcloud_permalink) {
     if (_srcEnabled('soundcloud')) pills.push(`<a class="result-pill" href="https://soundcloud.com/${esc(a.soundcloud_permalink)}" target="_blank" rel="noopener"${scTitle}>${sourceIcon('soundcloud', 14)} SoundCloud ↗</a>`);
+  } else if (a.source === 'deezer' && deezerArtistUrl(a)) {
+    if (_srcEnabled('deezer')) pills.push(`<a class="result-pill" href="${esc(deezerArtistUrl(a))}" target="_blank" rel="noopener"${dzTitle}>${sourceIcon('deezer', 14)} Deezer ↗</a>`);
   } else {
     if (a.mbid && _srcEnabled('musicbrainz')) pills.push(`<a class="result-pill" href="https://musicbrainz.org/artist/${esc(a.mbid)}" target="_blank" rel="noopener">${sourceIcon('musicbrainz', 14)} MusicBrainz ↗</a>`);
     if (a.itunes_artist_id && _srcEnabled('itunes')) pills.push(`<a class="result-pill" href="https://music.apple.com/artist/${esc(String(a.name).toLowerCase().replace(/[^a-z0-9]/g, ''))}/${esc(a.itunes_artist_id)}" target="_blank" rel="noopener"${appleTitle}>${sourceIcon('itunes', 14)} Apple Music ↗</a>`);
     if (a.bandcamp_url && _srcEnabled('bandcamp')) pills.push(`<a class="result-pill" href="https://${esc(a.bandcamp_url)}" target="_blank" rel="noopener"${bcTitle}>${sourceIcon('bandcamp', 14)} Bandcamp ↗</a>`);
     if (a.soundcloud_permalink && _srcEnabled('soundcloud')) pills.push(`<a class="result-pill" href="https://soundcloud.com/${esc(a.soundcloud_permalink)}" target="_blank" rel="noopener"${scTitle}>${sourceIcon('soundcloud', 14)} SoundCloud ↗</a>`);
+    if (deezerArtistUrl(a) && _srcEnabled('deezer')) pills.push(`<a class="result-pill" href="${esc(deezerArtistUrl(a))}" target="_blank" rel="noopener"${dzTitle}>${sourceIcon('deezer', 14)} Deezer ↗</a>`);
   }
   pills.push(mbConfirmedTag(a));
   if (a._link_name_only) {
@@ -76,12 +81,13 @@ function searchResultPills(a) {
 }
 
 // Visible marker placed to the right of the source badges when MB URL
-// relationships confirmed the Apple Music / SoundCloud links.
+// relationships confirmed the Apple Music / Bandcamp / SoundCloud / Deezer links.
 function mbConfirmedTag(a) {
   const bits = [];
   if (a._confirmed_apple) bits.push("Apple Music");
   if (a._confirmed_bc) bits.push("Bandcamp");
   if (a._confirmed_sc) bits.push("SoundCloud");
+  if (a._confirmed_deezer) bits.push("Deezer");
   if (!bits.length) return "";
   return html`<span class="mb-confirmed-tag" title="${bits.join(" + ")} link${bits.length > 1 ? "s" : ""} confirmed via this artist's MusicBrainz page">✓ MB</span>`;
 }
@@ -173,6 +179,17 @@ function _applyMbLinksToEntry(a, d) {
     }
     if (!a._confirmed_bc) { a._confirmed_bc = true; changed = true; }
   }
+  if (d.deezer_id) {
+    if (String(a.deezer_id || "") !== String(d.deezer_id)) {
+      a.deezer_id = d.deezer_id;
+      changed = true;
+    }
+    if (d.deezer_url && a.deezer_url !== d.deezer_url) {
+      a.deezer_url = d.deezer_url;
+      changed = true;
+    }
+    if (!a._confirmed_deezer) { a._confirmed_deezer = true; changed = true; }
+  }
   if (d.streaming && !a._mb_streaming) a._mb_streaming = d.streaming;
   return changed;
 }
@@ -260,8 +277,8 @@ const _moreBtn = document.getElementById("search-more-btn");
 if (_moreBtn) _moreBtn.addEventListener("click", () => { _searchVisibleCount += SEARCH_PAGE_SIZE; renderSearchPage(); });
 
 // --- Search platform filter (which sources the Artists search queries) ---
-const SEARCH_SOURCES_ALL = ["musicbrainz", "itunes", "bandcamp", "soundcloud"];
-const SEARCH_SOURCE_LABELS = { musicbrainz: "MB", itunes: "Apple", bandcamp: "BC", soundcloud: "SC" };
+const SEARCH_SOURCES_ALL = ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"];
+const SEARCH_SOURCE_LABELS = { musicbrainz: "MB", itunes: "Apple", bandcamp: "BC", soundcloud: "SC", deezer: "Deezer" };
 let _searchSources = [...SEARCH_SOURCES_ALL];
 try {
   const saved = JSON.parse(localStorage.getItem("mrt_search_sources") || "null");
@@ -311,7 +328,7 @@ function updateSearchSourceBtn() {
   const active = _searchSources.filter(s => _srcEnabled(s));
   const show = active.length ? active : _searchSources;
   const enabledAll = SEARCH_SOURCES_ALL.filter(s => _srcEnabled(s));
-  const full = show.map(s => ({ musicbrainz: "MusicBrainz", itunes: "Apple Music", bandcamp: "Bandcamp", soundcloud: "SoundCloud" }[s])).join(", ");
+  const full = show.map(s => ({ musicbrainz: "MusicBrainz", itunes: "Apple Music", bandcamp: "Bandcamp", soundcloud: "SoundCloud", deezer: "Deezer" }[s])).join(", ");
   btn.textContent = (enabledAll.length && show.length === enabledAll.length ? "All" : show.map(s => SEARCH_SOURCE_LABELS[s]).join("+")) + " ▾";
   btn.title = `Search: ${full}. Click to choose platforms.`;
 }
@@ -419,10 +436,25 @@ async function addArtist(artist, btn) {
   if (artist.soundcloud_permalink) {
     sourcesToAdd.push({ source: "soundcloud", id: artist.soundcloud_permalink });
   }
+  const deezerIdentifier = deezerArtistId(artist) || artist.deezer_url || "";
+  if (deezerIdentifier && _srcEnabled("deezer")) {
+    sourcesToAdd.push({ source: "deezer", id: deezerIdentifier });
+  }
 
-  // Default to the original source if neither is set (legacy)
+  // Default to the original source if neither is set (legacy).  Do not fall
+  // back to a disabled Deezer-only search result with an undefined MBID.
   if (sourcesToAdd.length === 0) {
-    sourcesToAdd.push({ source: artist.source, id: artist.mbid });
+    const legacySource = artist.source || "musicbrainz";
+    const legacyId = legacySource === "deezer" ? deezerIdentifier : artist.mbid;
+    if (legacyId && _srcEnabled(legacySource)) {
+      sourcesToAdd.push({ source: legacySource, id: legacyId });
+    }
+  }
+  if (sourcesToAdd.length === 0) {
+    btn.textContent = "No enabled source";
+    btn.disabled = false;
+    showToast("Enable a source or choose an artist with an enabled identifier");
+    return;
   }
 
   let totalReleases = 0;
@@ -505,6 +537,89 @@ async function loadArtists() {
   }
   _updateTrackedBtn();
   renderTrackedArtists();
+  _resumeSourceBackfillPolling();
+}
+
+let _sourceBackfillPolling = false;
+let _sourceBackfillIdleHtml = null;
+
+function _restoreSourceBackfillButton() {
+  const btn = document.getElementById("backfill-sources-btn");
+  if (!btn) return;
+  btn.disabled = false;
+  if (_sourceBackfillIdleHtml !== null) btn.innerHTML = _sourceBackfillIdleHtml;
+}
+
+function _resumeSourceBackfillPolling() {
+  if (_sourceBackfillPolling) return;
+  _pollSourceBackfill(null, { notify: false });
+}
+
+async function _pollSourceBackfill(initial = null, { notify = false } = {}) {
+  if (_sourceBackfillPolling) return;
+  _sourceBackfillPolling = true;
+  const btn = document.getElementById("backfill-sources-btn");
+  if (btn && _sourceBackfillIdleHtml === null) _sourceBackfillIdleHtml = btn.innerHTML;
+  let data = initial;
+  let sawRun = false;
+  let sawPending = false;
+  try {
+    if (!data || typeof data.running !== "boolean") {
+      data = await api("/api/artists/backfill-sources");
+    }
+    while (data && (data.running || Number(data.pending) > 0)) {
+      sawRun = true;
+      if (!data.running) sawPending = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = data.running && data.total
+          ? `Linking sources… ${data.processed}/${data.total}`
+          : "Checking links…";
+      }
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      data = await api("/api/artists/backfill-sources");
+    }
+    if (notify) {
+      if (data && data.total) {
+        const bits = [];
+        if (data.links_added) {
+          bits.push(`Added ${data.links_added} link${data.links_added === 1 ? "" : "s"} from MusicBrainz`);
+        } else {
+          bits.push(`Checked ${data.total} artist${data.total === 1 ? "" : "s"} — no new links found`);
+        }
+        if (data.failed) bits.push(`${data.failed} failed`);
+        showToast(bits.join(" · "));
+      } else if (sawPending) {
+        showToast("Source links checked");
+      } else {
+        showToast("No missing source links to fill");
+      }
+    }
+  } catch {
+    if (notify) showToast("Could not fill artist links — check Logs");
+  } finally {
+    _sourceBackfillPolling = false;
+    _restoreSourceBackfillButton();
+  }
+  if (sawRun) loadArtists();
+}
+
+async function backfillArtistSources() {
+  if (_sourceBackfillPolling) return;
+  const btn = document.getElementById("backfill-sources-btn");
+  if (btn && btn.disabled) return;
+  if (btn) {
+    if (_sourceBackfillIdleHtml === null) _sourceBackfillIdleHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "Checking links…";
+  }
+  try {
+    const data = await api("/api/artists/backfill-sources", { method: "POST" });
+    await _pollSourceBackfill(data, { notify: true });
+  } catch {
+    _restoreSourceBackfillButton();
+    showToast("Could not fill artist links — check Logs");
+  }
 }
 
 async function backfillArtistNotes() {
@@ -549,10 +664,12 @@ function renderTrackedArtistItem(a) {
       const hasItunes = !!a.itunes_artist_id;
       const hasBc = !!a.bandcamp_url;
       const hasSc = !!a.soundcloud_permalink;
+      const hasDz = !!deezerArtistUrl(a);
       const mbOn = _srcEnabled('musicbrainz');
       const itOn = _srcEnabled('itunes');
       const bcOn = _srcEnabled('bandcamp');
       const scOn = _srcEnabled('soundcloud');
+      const dzOn = _srcEnabled('deezer');
 
       // Build compact icon-only source buttons (32px targets, + badge when unlinked).
       // Sources disabled in Settings are hidden entirely.
@@ -588,6 +705,13 @@ function renderTrackedArtistItem(a) {
       } else {
         sourceIcons += `<button class="source-icon-btn unlinked"${dataAttrs({ action: "open-link-source", id: a.id, source: "soundcloud", name: a.name })} title="Link SoundCloud for ${esc(a.name)}" aria-label="Link SoundCloud for ${esc(a.name)}"><img src="/static/assets/soundcloud.svg" alt=""></button>`;
       }
+      }
+      if (dzOn) {
+        if (hasDz) {
+          sourceIcons += `<a class="source-icon-btn linked" href="${esc(deezerArtistUrl(a))}" target="_blank" rel="noopener" title="Deezer — linked, click to open" aria-label="Open ${esc(a.name)} on Deezer"><img src="/static/assets/deezer.svg" alt=""></a>`;
+        } else {
+          sourceIcons += `<button class="source-icon-btn unlinked"${dataAttrs({ action: "open-link-source", id: a.id, source: "deezer", name: a.name })} title="Link Deezer for ${esc(a.name)}" aria-label="Link Deezer for ${esc(a.name)}"><img src="/static/assets/deezer.svg" alt=""></button>`;
+        }
       }
       // MB external links (on-demand viewer for the artist's url-rels)
       if (hasMb) {
@@ -628,6 +752,14 @@ function renderTrackedArtistItem(a) {
         dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "open-link-source", id: a.id, source: "soundcloud", name: a.name })}><img src="/static/assets/soundcloud.svg" alt="" class="dropdown-icon"> Link SoundCloud</button>`;
       }
       }
+      // Deezer
+      if (dzOn) {
+      if (hasDz) {
+        dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "confirm-unlink", id: a.id, source: "deezer" })}><img src="/static/assets/deezer.svg" alt="" class="dropdown-icon"> Unlink Deezer</button>`;
+      } else {
+        dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "open-link-source", id: a.id, source: "deezer", name: a.name })}><img src="/static/assets/deezer.svg" alt="" class="dropdown-icon"> Link Deezer</button>`;
+      }
+      }
       // Untrack (red, with confirmation)
       const archiveIcon = `<svg class="dropdown-icon dropdown-icon-mono" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></svg>`;
       dropdownItems = `<button class="dropdown-item"${dataAttrs({ action: "check-artist", id: a.id })}>↻ Check this artist</button>` + dropdownItems;
@@ -636,7 +768,7 @@ function renderTrackedArtistItem(a) {
       dropdownItems += `<button class="dropdown-item"${dataAttrs({ action: "edit-disambiguation", id: a.id })}><img src="/static/assets/edit.svg" alt="" class="dropdown-icon dropdown-icon-mono"> Edit note…</button>`;
       dropdownItems += `<button class="dropdown-item danger"${dataAttrs({ action: "confirm-remove", id: a.id })}>Untrack</button>`;
       
-      const noteSourceLabel = ({ mb: "MusicBrainz", wikidata: "Wikidata", wikipedia: "Wikipedia", bandcamp: "Bandcamp", soundcloud: "SoundCloud", itunes: "Apple Music", llm: "AI" })[a.note_source] || "";
+      const noteSourceLabel = ({ mb: "MusicBrainz", wikidata: "Wikidata", wikipedia: "Wikipedia", bandcamp: "Bandcamp", soundcloud: "SoundCloud", deezer: "Deezer", itunes: "Apple Music", llm: "AI" })[a.note_source] || "";
       const noteTitle = noteSourceLabel ? ` title="Auto-filled from ${esc(noteSourceLabel)} — use Edit note to change"` : "";
       return `
         <div class="artist-item${archived ? " archived" : ""}">
@@ -780,7 +912,9 @@ function confirmUnlinkArtist(id, source, btn) {
   const sourceLabel = source === 'musicbrainz' ? 'MusicBrainz'
     : source === 'itunes' ? 'Apple Music'
     : source === 'bandcamp' ? 'Bandcamp'
-    : 'SoundCloud';
+    : source === 'soundcloud' ? 'SoundCloud'
+    : source === 'deezer' ? 'Deezer'
+    : source;
   const name = _artistName(id);
   const returnFocus = _artistManageButton(btn);
   _closeArtistMenus();

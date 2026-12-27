@@ -84,7 +84,7 @@ function _safeHttpUrl(value) {
 function _cleanAssistantProposal(raw) {
   if (!raw || typeof raw !== "object") return null;
   if (raw.kind === "link_source") {
-    const source = ["musicbrainz", "itunes", "bandcamp", "soundcloud"].includes(raw.source) ? raw.source : "";
+    const source = ["musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"].includes(raw.source) ? raw.source : "";
     const identifier = String(raw.identifier || "").slice(0, 300);
     const url = _safeHttpUrl(raw.url);
     if (!source || !identifier || !url) return null;
@@ -120,12 +120,15 @@ function _cleanAssistantProposal(raw) {
   if (raw.kind === "add_artist") {
     const name = String(raw.name || "").slice(0, 200);
     const sources = (Array.isArray(raw.sources) ? raw.sources : [])
-      .slice(0, 4)
+      .slice(0, 5)
       .map(s => ({
         source: String((s && s.source) || "").slice(0, 20),
         id: String((s && s.id) || "").slice(0, 300),
         label: String((s && s.label) || "").slice(0, 40),
         url: _safeHttpUrl(s && s.url),
+        evidence: s && s.evidence && typeof s.evidence === "object" ? {
+          mb_confirmed: s.evidence.mb_confirmed === true,
+        } : null,
       }))
       .filter(s => s.source && s.id && s.url);
     if (!name || !sources.length) return null;
@@ -620,6 +623,7 @@ function _assistantSourceLabel(source) {
     itunes: "Apple Music",
     bandcamp: "Bandcamp",
     soundcloud: "SoundCloud",
+    deezer: "Deezer",
   }[source] || String(source || "");
 }
 
@@ -832,7 +836,11 @@ function _assistantProposalHtml(proposal, msgIndex, stepIndex, resolution, resol
     : proposal.sources;
   const rowsHtml = rows.map(row => {
     const icon = typeof sourceIcon === "function" ? sourceIcon(row.source, 14) : "";
-    const evidence = row.source === "soundcloud" ? _assistantEvidenceTag(proposal.evidence) : "";
+    const evidenceData = row.evidence || proposal.evidence;
+    const showEvidence = evidenceData && (
+      evidenceData.mb_confirmed || row.source === "soundcloud"
+    );
+    const evidence = showEvidence ? _assistantEvidenceTag(evidenceData) : "";
     return html`
       <span class="assistant-proposal-row">
         <a class="result-pill assistant-proposal-pill" href="${row.url}" target="_blank" rel="noopener noreferrer" title="Open ${row.label} profile">

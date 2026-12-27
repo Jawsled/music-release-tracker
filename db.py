@@ -12,7 +12,7 @@ from pathlib import Path
 DB_PATH = str(Path(__file__).resolve().parent / "music-release-tracker.db")
 
 # Bump when the artist export gains a field so importers can adapt.
-ARTISTS_EXPORT_VERSION = 6
+ARTISTS_EXPORT_VERSION = 8
 # Number of automatic artist JSON snapshots kept in BACKUP/.
 ARTIST_BACKUP_KEEP = 30
 # Bump to discard notes produced by an older automatic backfill policy.
@@ -124,6 +124,10 @@ def init_db():
             note_source TEXT DEFAULT '',
             note_checked_at TEXT DEFAULT '',
             itunes_artist_id INTEGER,
+            deezer_id INTEGER,
+            deezer_url TEXT,
+            mb_confirmed_links TEXT DEFAULT '',
+            links_checked_at TEXT DEFAULT '',
             added_at TEXT NOT NULL
         );
 
@@ -142,6 +146,8 @@ def init_db():
             itunes_collection_id TEXT,
             artwork_url TEXT DEFAULT '',
             credits TEXT DEFAULT '',
+            deezer_album_id INTEGER,
+            track_count INTEGER,
             FOREIGN KEY (artist_id) REFERENCES artists(id) ON DELETE CASCADE
         );
 
@@ -210,6 +216,12 @@ def init_db():
         "ALTER TABLE releases ADD COLUMN bandcamp_item_type TEXT",
         "ALTER TABLE artists ADD COLUMN note_source TEXT DEFAULT ''",
         "ALTER TABLE artists ADD COLUMN note_checked_at TEXT DEFAULT ''",
+        "ALTER TABLE artists ADD COLUMN deezer_id INTEGER",
+        "ALTER TABLE artists ADD COLUMN deezer_url TEXT",
+        "ALTER TABLE releases ADD COLUMN deezer_album_id INTEGER",
+        "ALTER TABLE releases ADD COLUMN track_count INTEGER",
+        "ALTER TABLE artists ADD COLUMN mb_confirmed_links TEXT DEFAULT ''",
+        "ALTER TABLE artists ADD COLUMN links_checked_at TEXT DEFAULT ''",
     ]
     for sql in migrations:
         try:
@@ -217,6 +229,34 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass  # Column already exists
+
+    # Existing rows with a stored tracklist can derive their count without a
+    # fetch. Singles use this to decide whether their Tracklist button shows.
+    try:
+        rows = conn.execute(
+            "SELECT id, track_titles FROM releases "
+            "WHERE COALESCE(track_count, 0) = 0 "
+            "AND COALESCE(track_titles, '') != ''"
+        ).fetchall()
+        filled = 0
+        for row in rows:
+            try:
+                titles = json.loads(row["track_titles"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(titles, list):
+                continue
+            count = sum(1 for title in titles if str(title or "").strip())
+            if count > 0:
+                conn.execute(
+                    "UPDATE releases SET track_count = ? WHERE id = ?",
+                    (count, row["id"]),
+                )
+                filled += 1
+        if filled:
+            conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
     # Existing notes pre-date note provenance. Treat every non-empty note as
     # user-owned so automatic backfill can never overwrite or clear it.
@@ -287,6 +327,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_releases_artist_sc_track ON releases(artist_id, soundcloud_track_id)",
         "CREATE INDEX IF NOT EXISTS idx_releases_artist_sc_playlist ON releases(artist_id, soundcloud_playlist_id)",
         "CREATE INDEX IF NOT EXISTS idx_releases_artist_bc ON releases(artist_id, bandcamp_item_id)",
+        "CREATE INDEX IF NOT EXISTS idx_releases_artist_deezer ON releases(artist_id, deezer_album_id)",
         "CREATE INDEX IF NOT EXISTS idx_releases_unseen ON releases(notified, is_visible)",
         "CREATE INDEX IF NOT EXISTS idx_releases_visible_date ON releases(is_visible, release_date, first_seen_at)",
         "CREATE INDEX IF NOT EXISTS idx_releases_hidden_reason ON releases(is_visible, hidden_reason)",
@@ -294,6 +335,8 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_artists_itunes ON artists(itunes_artist_id)",
         "CREATE INDEX IF NOT EXISTS idx_artists_sc ON artists(soundcloud_permalink)",
         "CREATE INDEX IF NOT EXISTS idx_artists_bc ON artists(bandcamp_url)",
+        "CREATE INDEX IF NOT EXISTS idx_artists_deezer_id ON artists(deezer_id)",
+        "CREATE INDEX IF NOT EXISTS idx_artists_deezer_url ON artists(deezer_url)",
         "CREATE INDEX IF NOT EXISTS idx_dedup_suggestions_artist ON dedup_suggestions(artist_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_dedup_pair_decisions_artist ON dedup_pair_decisions(artist_id, decision)",
     ]
@@ -393,6 +436,10 @@ def _artists_export_payload(artists: list[dict]) -> dict:
                 "soundcloud_permalink": a.get("soundcloud_permalink"),
                 "bandcamp_url": a.get("bandcamp_url"),
                 "bandcamp_band_id": a.get("bandcamp_band_id"),
+                "deezer_id": a.get("deezer_id"),
+                "deezer_url": a.get("deezer_url"),
+                "mb_confirmed_links": artist_confirmed_links(a),
+                "links_checked_at": a.get("links_checked_at", "") or "",
                 "archived": bool(a.get("archived")),
                 "favorite": bool(a.get("favorite")),
             }
@@ -488,22 +535,34 @@ def add_artist(
     soundcloud_permalink: str | None = None,
     bandcamp_url: str | None = None,
     bandcamp_band_id: str | None = None,
+    deezer_id: int | None = None,
+    deezer_url: str | None = None,
     archived: bool = False,
     favorite: bool = False,
     note_source: str = "",
+    mb_confirmed_links: dict | str | None = None,
+    links_checked_at: str = "",
 ) -> dict:
     conn = get_db()
     note_source = (note_source or "").strip().lower()
     if not note_source and (disambiguation or "").strip():
         note_source = "manual"
+    if isinstance(mb_confirmed_links, dict):
+        confirmed_text = (
+            json.dumps(mb_confirmed_links, sort_keys=True) if mb_confirmed_links else ""
+        )
+    else:
+        confirmed_text = str(mb_confirmed_links or "").strip()
     cursor = conn.execute(
         "INSERT INTO artists (mbid, name, disambiguation, note_source, note_checked_at, "
         "itunes_artist_id, soundcloud_permalink, bandcamp_url, bandcamp_band_id, "
+        "deezer_id, deezer_url, mb_confirmed_links, links_checked_at, "
         "archived, favorite, added_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             mbid, name, disambiguation, note_source, "", itunes_artist_id,
-            soundcloud_permalink, bandcamp_url, bandcamp_band_id,
+            soundcloud_permalink, bandcamp_url, bandcamp_band_id, deezer_id,
+            deezer_url, confirmed_text, str(links_checked_at or "").strip(),
             1 if archived else 0, 1 if favorite else 0, _now_iso(),
         ),
     )
@@ -606,6 +665,119 @@ def get_artist_by_bandcamp_url(bandcamp_url: str) -> dict | None:
     return dict(row) if row else None
 
 
+def get_artist_by_deezer_id(deezer_id: int) -> dict | None:
+    """Look up an artist by their numeric Deezer artist ID."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM artists WHERE deezer_id = ?", (int(deezer_id),)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_artist_by_deezer_url(deezer_url: str) -> dict | None:
+    """Look up an artist by their canonical Deezer artist URL."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM artists WHERE deezer_url = ?", (deezer_url,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def artist_confirmed_links(artist: dict) -> dict[str, str]:
+    """Return the stored MusicBrainz-confirmed source values for an artist.
+
+    The map keys are source names (``itunes``, ``soundcloud``, ``bandcamp``,
+    ``deezer``) and values are the identifiers confirmed by artist URL
+    relationships. Callers compare these with the artist's current fields so a
+    manually changed or removed link is never shown as confirmed.
+    """
+    raw = (artist or {}).get("mb_confirmed_links")
+    if isinstance(raw, dict):
+        data = raw
+    else:
+        text = (raw or "").strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(key): str(value)
+        for key, value in data.items()
+        if value not in (None, "")
+    }
+
+
+def set_artist_mb_links(
+    artist_id: int,
+    updates: dict,
+    confirmed_links: dict[str, str],
+) -> dict | None:
+    """Apply MB link backfill fields and store confirmation state.
+
+    Each update is applied only when that field is still empty on the latest
+    row, so an in-flight backfill can never overwrite a link the user just set.
+    ``confirmed_links`` replaces the stored confirmation map with the values
+    currently verified against the artist's MusicBrainz relations.
+    """
+    allowed = {
+        "itunes_artist_id",
+        "soundcloud_permalink",
+        "bandcamp_url",
+        "bandcamp_band_id",
+        "deezer_id",
+        "deezer_url",
+    }
+    for column in updates:
+        if column not in allowed:
+            raise ValueError(f"Unsupported artist link field: {column}")
+    conn = get_db()
+    current = conn.execute(
+        "SELECT * FROM artists WHERE id = ?", (artist_id,)
+    ).fetchone()
+    if current is None:
+        return None
+    row = dict(current)
+    empty_fields = {
+        "itunes_artist_id": not row.get("itunes_artist_id"),
+        "soundcloud_permalink": not str(row.get("soundcloud_permalink") or "").strip(),
+        "bandcamp_url": not str(row.get("bandcamp_url") or "").strip(),
+        "bandcamp_band_id": not str(row.get("bandcamp_band_id") or "").strip(),
+        "deezer_id": not row.get("deezer_id"),
+        "deezer_url": not str(row.get("deezer_url") or "").strip(),
+    }
+    assignments: list[str] = []
+    params: list[object] = []
+    for column, value in updates.items():
+        if not empty_fields[column]:
+            continue
+        assignments.append(f"{column} = ?")
+        params.append(value)
+    clean_confirmed = {
+        str(key): str(value)
+        for key, value in (confirmed_links or {}).items()
+        if str(key) in ("itunes", "soundcloud", "bandcamp", "deezer")
+        and value not in (None, "")
+    }
+    assignments.append("mb_confirmed_links = ?")
+    params.append(
+        json.dumps(clean_confirmed, sort_keys=True) if clean_confirmed else ""
+    )
+    assignments.append("links_checked_at = ?")
+    params.append(_now_iso())
+    params.append(artist_id)
+    conn.execute(
+        f"UPDATE artists SET {', '.join(assignments)} WHERE id = ?",
+        params,
+    )
+    _maybe_commit()
+    row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def link_artist(
     artist_id: int,
     mbid: str,
@@ -613,10 +785,22 @@ def link_artist(
     soundcloud_permalink: str | None = None,
     bandcamp_url: str | None = None,
     bandcamp_band_id: str | None = None,
+    deezer_id: int | None = None,
+    deezer_url: str | None = None,
 ) -> dict:
-    """Link a MusicBrainz, iTunes, SoundCloud, or Bandcamp ID to an artist."""
+    """Link a supported external artist ID or URL to an artist."""
     conn = get_db()
     if mbid:
+        current = conn.execute(
+            "SELECT mbid FROM artists WHERE id = ?", (artist_id,)
+        ).fetchone()
+        if current is not None and (current["mbid"] or "") != mbid:
+            # Confirmations were derived from the previous MusicBrainz artist.
+            conn.execute(
+                "UPDATE artists SET mb_confirmed_links = '', links_checked_at = '' "
+                "WHERE id = ?",
+                (artist_id,),
+            )
         conn.execute(
             "UPDATE artists SET mbid = ? WHERE id = ?",
             (mbid, artist_id),
@@ -659,9 +843,35 @@ def link_artist(
             "UPDATE artists SET bandcamp_band_id = ? WHERE id = ?",
             (str(bandcamp_band_id), artist_id),
         )
+    if deezer_id is not None or deezer_url:
+        if deezer_url:
+            conn.execute(
+                "UPDATE artists SET deezer_id = ?, deezer_url = ? WHERE id = ?",
+                (int(deezer_id) if deezer_id is not None else None, deezer_url, artist_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE artists SET deezer_id = ? WHERE id = ?",
+                (int(deezer_id), artist_id),
+            )
     _maybe_commit()
     row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
     return dict(row)
+
+
+def _drop_confirmed_links(conn, artist_id: int, keys: set[str]) -> None:
+    """Remove source keys from an artist's stored MB confirmation map."""
+    row = conn.execute(
+        "SELECT mb_confirmed_links FROM artists WHERE id = ?", (artist_id,)
+    ).fetchone()
+    if row is None:
+        return
+    confirmed = artist_confirmed_links(dict(row))
+    remaining = {key: value for key, value in confirmed.items() if key not in keys}
+    conn.execute(
+        "UPDATE artists SET mb_confirmed_links = ? WHERE id = ?",
+        (json.dumps(remaining, sort_keys=True) if remaining else "", artist_id),
+    )
 
 
 def unlink_artist_itunes(artist_id: int) -> dict:
@@ -672,6 +882,7 @@ def unlink_artist_itunes(artist_id: int) -> dict:
         "DELETE FROM releases WHERE artist_id = ? AND source = 'itunes'",
         (artist_id,),
     )
+    _drop_confirmed_links(conn, artist_id, {"itunes"})
     # Clear the iTunes ID
     conn.execute(
         "UPDATE artists SET itunes_artist_id = NULL WHERE id = ?",
@@ -690,9 +901,10 @@ def unlink_artist_mb(artist_id: int) -> dict:
         "DELETE FROM releases WHERE artist_id = ? AND source = 'musicbrainz'",
         (artist_id,),
     )
-    # Clear the MB ID
+    # Clear the MB ID and everything confirmed from its URL relationships
     conn.execute(
-        "UPDATE artists SET mbid = NULL WHERE id = ?",
+        "UPDATE artists SET mbid = NULL, mb_confirmed_links = '', "
+        "links_checked_at = '' WHERE id = ?",
         (artist_id,),
     )
     _maybe_commit()
@@ -707,6 +919,7 @@ def unlink_artist_soundcloud(artist_id: int) -> dict:
         "DELETE FROM releases WHERE artist_id = ? AND source = 'soundcloud'",
         (artist_id,),
     )
+    _drop_confirmed_links(conn, artist_id, {"soundcloud"})
     conn.execute(
         "UPDATE artists SET soundcloud_permalink = NULL WHERE id = ?",
         (artist_id,),
@@ -723,9 +936,27 @@ def unlink_artist_bandcamp(artist_id: int) -> dict:
         "DELETE FROM releases WHERE artist_id = ? AND source = 'bandcamp'",
         (artist_id,),
     )
+    _drop_confirmed_links(conn, artist_id, {"bandcamp"})
     conn.execute(
         "UPDATE artists SET bandcamp_url = NULL, bandcamp_band_id = NULL "
         "WHERE id = ?",
+        (artist_id,),
+    )
+    _maybe_commit()
+    row = conn.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    return dict(row)
+
+
+def unlink_artist_deezer(artist_id: int) -> dict:
+    """Remove Deezer artist identifiers and delete Deezer releases."""
+    conn = get_db()
+    conn.execute(
+        "DELETE FROM releases WHERE artist_id = ? AND source = 'deezer'",
+        (artist_id,),
+    )
+    _drop_confirmed_links(conn, artist_id, {"deezer"})
+    conn.execute(
+        "UPDATE artists SET deezer_id = NULL, deezer_url = NULL WHERE id = ?",
         (artist_id,),
     )
     _maybe_commit()
@@ -849,6 +1080,15 @@ def _track_titles_json(track_titles: list[str] | None) -> str:
     return json.dumps(titles) if titles else ""
 
 
+def _track_count_value(value) -> int | None:
+    """Positive integer track count, or None when missing/unknown."""
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
 def add_release(
     mbid: str,
     artist_id: int,
@@ -865,8 +1105,10 @@ def add_release(
     soundcloud_playlist_id: str | None = None,
     bandcamp_item_id: str | None = None,
     bandcamp_item_type: str | None = None,
+    deezer_album_id: int | None = None,
     return_id: bool = False,
     track_titles: list[str] | None = None,
+    track_count: int | None = None,
 ) -> bool | int:
     """Insert a release, or update release_date if it already exists.
     
@@ -884,6 +1126,10 @@ def add_release(
 
     track_titles: album/EP tracklist used by duplicate detection. Backfilled
     silently when supplied; an empty fetch never clears an existing list.
+
+    track_count: the source's total track count (e.g. iTunes trackCount), or
+    inferred from ``track_titles``. Used to show Tracklist on multi-track
+    Singles; backfilled silently when supplied, never cleared.
     """
     conn = get_db()
     # For non-MB releases, use their own ID as uniqueness key
@@ -893,33 +1139,56 @@ def add_release(
         unique_key = soundcloud_playlist_id or soundcloud_track_id or mbid
     elif source == "bandcamp":
         unique_key = bandcamp_item_id or mbid
+    elif source == "deezer":
+        unique_key = str(deezer_album_id) if deezer_album_id else mbid
     else:
         unique_key = mbid
 
+    track_titles_json = _track_titles_json(track_titles)
+    effective_track_count = _track_count_value(track_count)
+    if effective_track_count is None and track_titles_json:
+        try:
+            stored_titles = json.loads(track_titles_json)
+        except ValueError:
+            stored_titles = []
+        if isinstance(stored_titles, list) and stored_titles:
+            effective_track_count = len(stored_titles)
+
     # Build the uniqueness query based on available identifiers
-    if soundcloud_playlist_id:
+    existing_select = (
+        "SELECT id, release_date, credits, mb_url, track_titles, track_count "
+        "FROM releases "
+    )
+    if source == "deezer" and deezer_album_id:
         existing = conn.execute(
-            "SELECT id, release_date, credits, mb_url, track_titles FROM releases WHERE artist_id = ? AND soundcloud_playlist_id = ?",
+            existing_select + "WHERE artist_id = ? AND deezer_album_id = ?",
+            (artist_id, deezer_album_id),
+        ).fetchone()
+    elif soundcloud_playlist_id:
+        existing = conn.execute(
+            existing_select + "WHERE artist_id = ? AND soundcloud_playlist_id = ?",
             (artist_id, soundcloud_playlist_id),
         ).fetchone()
     elif soundcloud_track_id:
         existing = conn.execute(
-            "SELECT id, release_date, credits, mb_url, track_titles FROM releases WHERE artist_id = ? AND soundcloud_track_id = ?",
+            existing_select + "WHERE artist_id = ? AND soundcloud_track_id = ?",
             (artist_id, soundcloud_track_id),
         ).fetchone()
     elif bandcamp_item_id:
         existing = conn.execute(
-            "SELECT id, release_date, credits, mb_url, track_titles FROM releases WHERE artist_id = ? AND bandcamp_item_id = ?",
+            existing_select + "WHERE artist_id = ? AND bandcamp_item_id = ?",
             (artist_id, bandcamp_item_id),
         ).fetchone()
     elif itunes_collection_id:
         existing = conn.execute(
-            "SELECT id, release_date, credits, mb_url, track_titles FROM releases WHERE artist_id = ? AND (mbid = ? OR itunes_collection_id = ?)",
+            existing_select
+            + "WHERE artist_id = ? AND source = 'itunes' "
+            "AND (mbid = ? OR itunes_collection_id = ?)",
             (artist_id, unique_key, unique_key),
         ).fetchone()
     else:
         existing = conn.execute(
-            "SELECT id, release_date, credits, mb_url, track_titles FROM releases WHERE artist_id = ? AND mbid = ?",
+            existing_select + "WHERE artist_id = ? AND mbid = ?",
             (artist_id, unique_key),
         ).fetchone()
 
@@ -948,11 +1217,16 @@ def add_release(
             )
         # Store/refresh the tracklist when the source supplied one. This is
         # a silent backfill like credits, not a new-release change.
-        track_titles_json = _track_titles_json(track_titles)
         if track_titles_json and existing["track_titles"] != track_titles_json:
             conn.execute(
                 "UPDATE releases SET track_titles = ? WHERE id = ?",
                 (track_titles_json, existing["id"]),
+            )
+        if (effective_track_count
+                and existing["track_count"] != effective_track_count):
+            conn.execute(
+                "UPDATE releases SET track_count = ? WHERE id = ?",
+                (effective_track_count, existing["id"]),
             )
         _maybe_commit()
         if return_id and changed:
@@ -961,9 +1235,9 @@ def add_release(
 
     cursor = conn.execute(
         """INSERT INTO releases
-           (mbid, artist_id, source, title, release_type, release_date, first_seen_at, notified, mb_url, itunes_collection_id, artwork_url, credits, soundcloud_track_id, soundcloud_playlist_id, bandcamp_item_id, bandcamp_item_type, track_titles)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (unique_key, artist_id, source, title, release_type, release_date, _now_iso(), notified, mb_url, itunes_collection_id, artwork_url, credits, soundcloud_track_id, soundcloud_playlist_id, bandcamp_item_id, bandcamp_item_type, _track_titles_json(track_titles)),
+           (mbid, artist_id, source, title, release_type, release_date, first_seen_at, notified, mb_url, itunes_collection_id, artwork_url, credits, soundcloud_track_id, soundcloud_playlist_id, bandcamp_item_id, bandcamp_item_type, deezer_album_id, track_titles, track_count)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (unique_key, artist_id, source, title, release_type, release_date, _now_iso(), notified, mb_url, itunes_collection_id, artwork_url, credits, soundcloud_track_id, soundcloud_playlist_id, bandcamp_item_id, bandcamp_item_type, deezer_album_id, track_titles_json, effective_track_count),
     )
     _maybe_commit()
     return cursor.lastrowid if return_id else True
@@ -1694,21 +1968,87 @@ def unhide_releases_matching(
     return updated
 
 
-# Source preference when choosing which copy of a duplicate survives.
-# MusicBrainz is authoritative; iTunes and Bandcamp are complementary and
-# only fill in releases MB has no entry for (yet). Bandcamp outranks
-# SoundCloud because its album/EP pages carry richer release metadata.
-SOURCE_PRIORITY = {
-    "musicbrainz": 0,
-    "itunes": 1,
-    "bandcamp": 2,
-    "soundcloud": 3,
-}
+# Known release sources and the default survivor order when choosing which copy
+# of a duplicate stays visible. MusicBrainz is authoritative; iTunes and
+# Bandcamp are complementary and only fill in releases MB has no entry for
+# (yet). Bandcamp outranks SoundCloud by default because its album/EP pages
+# carry richer release metadata. Users can reorder this in Settings; unknown
+# sources rank after every known source.
+KNOWN_SOURCES: tuple[str, ...] = (
+    "musicbrainz",
+    "itunes",
+    "bandcamp",
+    "soundcloud",
+    "deezer",
+)
+DEFAULT_SOURCE_PRIORITY: list[str] = list(KNOWN_SOURCES)
+# Kept for compatibility with callers that inspect default ranks.
+SOURCE_PRIORITY = {name: rank for rank, name in enumerate(KNOWN_SOURCES)}
+_source_priority_cache: tuple[list[str], dict[str, int]] | None = None
+
+
+def clean_source_priority(priority) -> list[str]:
+    """Validate a source-priority order and return a complete list.
+
+    Strict: must be a list of known source names with no duplicates. Any known
+    source omitted from the list is appended in default order. Raises
+    ValueError with a user-facing message for invalid input.
+    """
+    if not isinstance(priority, list):
+        raise ValueError("priority must be a list")
+    order: list[str] = []
+    seen: set[str] = set()
+    for entry in priority:
+        if not isinstance(entry, str):
+            raise ValueError("priority entries must be strings")
+        name = entry.strip().lower()
+        if name not in KNOWN_SOURCES:
+            raise ValueError(f"unknown source: {entry}")
+        if name in seen:
+            raise ValueError(f"duplicate source: {name}")
+        seen.add(name)
+        order.append(name)
+    for name in DEFAULT_SOURCE_PRIORITY:
+        if name not in seen:
+            order.append(name)
+    return order
+
+
+def _source_priority_state() -> tuple[list[str], dict[str, int]]:
+    global _source_priority_cache
+    if _source_priority_cache is None:
+        order = list(DEFAULT_SOURCE_PRIORITY)
+        raw = get_meta("setting_source_priority")
+        if raw:
+            try:
+                order = clean_source_priority(json.loads(raw))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                order = list(DEFAULT_SOURCE_PRIORITY)
+        ranks = {name: i for i, name in enumerate(order)}
+        _source_priority_cache = (order, ranks)
+    return _source_priority_cache
+
+
+def get_source_priority() -> list[str]:
+    """Return the configured source priority order (highest priority first)."""
+    order, _ = _source_priority_state()
+    return list(order)
+
+
+def set_source_priority(priority) -> list[str]:
+    """Validate and persist source priority, returning the cleaned order."""
+    cleaned = clean_source_priority(priority)
+    set_meta("setting_source_priority", json.dumps(cleaned))
+    return cleaned
 
 
 def source_priority(source: str) -> int:
-    """Rank a release source; lower wins, unknown sources rank last."""
-    return SOURCE_PRIORITY.get((source or "").lower(), len(SOURCE_PRIORITY))
+    """Rank a release source under the configured priority; lower wins.
+
+    Unknown sources rank after every known source.
+    """
+    _, ranks = _source_priority_state()
+    return ranks.get((source or "").strip().lower(), len(ranks))
 
 
 def normalize_release_type(release_type: str) -> str:
@@ -1958,19 +2298,27 @@ def get_release_with_artist(release_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def get_release_by_id(release_id: str) -> dict | None:
+def get_release_by_id(release_id: str, source: str | None = None) -> dict | None:
     """Look up a release by its mbid or itunes_collection_id.
 
-    Returns the full release row including artist info, or None.
+    Returns the full release row including artist info, or None. When
+    ``source`` is given, restrict the lookup to that source so numeric IDs
+    reused across sources (e.g. iTunes collection and Deezer album IDs)
+    resolve to the requested release.
     """
     conn = get_db()
-    row = conn.execute(
-        """SELECT r.*, a.name as artist_name, a.mbid as artist_mbid
-           FROM releases r
-           JOIN artists a ON r.artist_id = a.id
-           WHERE r.mbid = ? OR r.itunes_collection_id = ?""",
-        (release_id, release_id),
-    ).fetchone()
+    sql = (
+        "SELECT r.*, a.name as artist_name, a.mbid as artist_mbid "
+        "FROM releases r "
+        "JOIN artists a ON r.artist_id = a.id "
+        "WHERE (r.mbid = ? OR r.itunes_collection_id = ?)"
+    )
+    params: list = [release_id, release_id]
+    source_key = (source or "").strip().lower()
+    if source_key:
+        sql += " AND r.source = ?"
+        params.append(source_key)
+    row = conn.execute(sql, params).fetchone()
     return dict(row) if row else None
 
 
@@ -2020,14 +2368,16 @@ def get_meta(key: str) -> str | None:
 
 
 def update_release_track_titles(release_id: int, track_titles: list[str]):
-    """Store track titles for an album/EP release (JSON list)."""
-    import json
+    """Store track titles (and track count) for a release (JSON list)."""
+    titles = [str(t).strip() for t in (track_titles or []) if str(t).strip()]
     conn = get_db()
     conn.execute(
-        "UPDATE releases SET track_titles = ? WHERE id = ?",
-        (json.dumps(track_titles), release_id),
+        "UPDATE releases SET track_titles = ?, "
+        "track_count = COALESCE(?, track_count) WHERE id = ?",
+        (json.dumps(track_titles), len(titles) or None, release_id),
     )
     _maybe_commit()
+
 
 
 def update_release_mb_url(release_id: int, mb_url: str):
@@ -2453,8 +2803,9 @@ def get_all_settings() -> dict[str, str]:
 
 
 def _invalidate_settings_cache():
-    global _settings_cache
+    global _settings_cache, _source_priority_cache
     _settings_cache = None
+    _source_priority_cache = None
     _invalidate_rule_cache()
 
 

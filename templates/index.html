@@ -7,7 +7,7 @@
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <script src="/static/js/themes.js?v=1"></script>
     <script>if (typeof applyCachedTheme === "function") applyCachedTheme();</script>
-<link rel="stylesheet" href="/static/style.css?v=65">
+<link rel="stylesheet" href="/static/style.css?v=66">
 </head>
 <body>
     <header class="app-header">
@@ -135,6 +135,11 @@
                                 <span class="settings-toggle-label">SoundCloud</span>
                                 <span class="settings-toggle-desc">Individual track releases</span>
                             </label>
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="source-deezer" data-change-action="save-settings">
+                                <span class="settings-toggle-label">Deezer</span>
+                                <span class="settings-toggle-desc">Opt-in: Deezer album and single metadata</span>
+                            </label>
                         </div>
                     </section>
                     <section class="settings-subsection" aria-label="Startup">
@@ -245,7 +250,7 @@
             <details class="settings-section settings-details" id="settings-dedup-section" aria-label="Dedup and Maintenance">
                 <summary class="settings-summary"><span class="ui-icon ui-icon-tool-call-star" aria-hidden="true"></span><span class="settings-summary-title">Dedup / Maintenance</span></summary>
                 <div class="settings-section-body">
-                    <p class="settings-hint">Duplicate passes hide matching titles/types (including SoundCloud tracks already on an album); MusicBrainz takes priority. Hidden duplicates remain under Hidden.</p>
+                    <p class="settings-hint">Duplicate passes hide matching titles/types (including SoundCloud tracks already on an album) using your source priority below. Hidden duplicates remain under Hidden.</p>
                     <div class="settings-field">
                         <label class="settings-field-label" for="setting-dedup-date-window">Release date window</label>
                         <div class="settings-number-row">
@@ -262,6 +267,15 @@
                         </label>
                     </div>
                     <p class="settings-hint">Suggestions are reviewed in Assistant; nothing is hidden until Confirm.</p>
+                    <div class="settings-subsection" id="source-priority-subsection" aria-label="Source priority">
+                        <h4>Source priority</h4>
+                        <p class="settings-hint">Highest priority wins when duplicate copies compete. Changing the order immediately re-checks automatic duplicates; copies you restored stay visible.</p>
+                        <div id="source-priority-list" class="priority-list" role="list" aria-live="polite"></div>
+                        <div class="priority-actions">
+                            <button type="button" class="link-btn" id="source-priority-reset-btn" data-action="reset-source-priority">Reset to default</button>
+                            <span id="source-priority-status" class="settings-status" aria-live="polite"></span>
+                        </div>
+                    </div>
                     <div class="settings-normalization">
                         <h4>Dedup normalization</h4>
                         <p class="settings-hint">Rules apply on the next Dedup run.</p>
@@ -419,6 +433,7 @@
                                     <option value="itunes">Apple Music</option>
                                     <option value="bandcamp">Bandcamp</option>
                                     <option value="soundcloud">SoundCloud</option>
+                                    <option value="deezer">Deezer</option>
                                 </select></span>
                             </label>
                             <label class="sort-control" title="Sort releases">
@@ -524,7 +539,7 @@
         <section id="tab-artists" class="tab-content">
             <div class="search-bar">
                 <div class="search-box">
-                    <input type="text" id="artist-search-input" placeholder="Search MusicBrainz, iTunes, Bandcamp and SoundCloud, or paste a link" aria-label="Search artists">
+                    <input type="text" id="artist-search-input" placeholder="Search MusicBrainz, iTunes, Bandcamp, SoundCloud and Deezer, or paste a link" aria-label="Search artists">
                     <div class="search-divider" aria-hidden="true"></div>
                     <div class="filter-dropdown" id="search-source-wrapper">
                         <button type="button" class="search-source-btn" id="search-source-btn" data-action="toggle-search-source-menu" aria-haspopup="true" aria-expanded="false" title="Choose which platforms to search">All ▾</button>
@@ -533,12 +548,13 @@
                             <label class="dropdown-check"><input type="checkbox" data-source="itunes" data-change-action="update-search-sources"> Apple Music</label>
                             <label class="dropdown-check"><input type="checkbox" data-source="bandcamp" data-change-action="update-search-sources"> Bandcamp</label>
                             <label class="dropdown-check"><input type="checkbox" data-source="soundcloud" data-change-action="update-search-sources"> SoundCloud</label>
+                            <label class="dropdown-check"><input type="checkbox" data-source="deezer" data-change-action="update-search-sources"> Deezer</label>
                         </div>
                     </div>
                 </div>
                 <button id="artist-search-btn"><span class="ui-icon ui-icon-search" aria-hidden="true"></span>Search</button>
             </div>
-            <p class="search-hint">Paste an MBID or an artist link from MusicBrainz, Apple Music, Spotify, SoundCloud, Bandcamp, Tidal, Qobuz, Amazon Music or YouTube.</p>
+            <p class="search-hint">Paste an MBID or an artist link from MusicBrainz, Apple Music, Deezer, Spotify, SoundCloud, Bandcamp, Tidal, Qobuz, Amazon Music or YouTube.</p>
             <div id="search-results" class="search-results" aria-live="polite"></div>
             <div id="search-more-wrap" class="search-more-wrap hidden"><button class="check-btn" id="search-more-btn">Show more</button></div>
             <div class="artists-header-row">
@@ -551,6 +567,7 @@
                     </div>
                 </div>
                 <div class="import-export-bar">
+                    <button id="backfill-sources-btn" class="link-btn" data-action="backfill-artist-sources" title="Fill missing Apple Music, Bandcamp, SoundCloud and Deezer links from MusicBrainz artist relationships — existing links are never overwritten"><span class="ui-icon ui-icon-add-link-horizontal" aria-hidden="true"></span>Fill missing links</button>
                     <button id="backfill-notes-btn" class="link-btn" data-action="backfill-artist-notes" title="Fill blank artist notes from MusicBrainz/Wikidata/Wikipedia and linked profile metadata"><span class="ui-icon ui-icon-edit" aria-hidden="true"></span>Fill missing notes</button>
                     <button id="export-artists-btn" class="link-btn" data-action="export-artists" title="Download tracked artists as JSON"><span class="ui-icon ui-icon-export" aria-hidden="true"></span>Export</button>
                     <button id="import-btn" class="link-btn" title="Import artists from a JSON file"><span class="ui-icon ui-icon-import-download" aria-hidden="true"></span>Import</button>
@@ -666,14 +683,14 @@
         </div>
     </div>
 
-    <script src="/static/js/core.js?v=30"></script>
-    <script src="/static/js/feed.js?v=47"></script>
-    <script src="/static/js/artists.js?v=38"></script>
+    <script src="/static/js/core.js?v=31"></script>
+    <script src="/static/js/feed.js?v=50"></script>
+    <script src="/static/js/artists.js?v=39"></script>
     <script src="/static/js/check.js?v=35"></script>
     <script src="/static/js/misc.js?v=24"></script>
-    <script src="/static/js/panels.js?v=38"></script>
-    <script src="/static/js/assistant.js?v=24"></script>
-    <script src="/static/js/modal.js?v=28"></script>
+    <script src="/static/js/panels.js?v=40"></script>
+    <script src="/static/js/assistant.js?v=25"></script>
+    <script src="/static/js/modal.js?v=29"></script>
     <script src="/static/js/calendar.js?v=2"></script>
     <script src="/static/js/init.js?v=30"></script>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>

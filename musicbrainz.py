@@ -715,6 +715,27 @@ def _extract_bandcamp_url(url: str) -> str | None:
     return host
 
 
+def _extract_deezer_artist_id(url: str) -> int | None:
+    """Extract the numeric artist ID from a Deezer artist URL."""
+    if not url or "deezer.com" not in url.lower():
+        return None
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url if "://" in url else f"https://{url}")
+        host = (parsed.hostname or "").lower()
+        if host not in ("deezer.com", "www.deezer.com"):
+            return None
+        parts = [p for p in parsed.path.split("/") if p]
+    except Exception:
+        return None
+    for index, part in enumerate(parts[:-1]):
+        if part.lower() == "artist":
+            candidate = parts[index + 1]
+            if candidate.isdigit():
+                return int(candidate)
+    return None
+
+
 async def get_artist_links(mbid: str) -> dict:
     """Fetch an artist's external links from MusicBrainz in a single call.
 
@@ -722,14 +743,16 @@ async def get_artist_links(mbid: str) -> dict:
     for two purposes:
       1. streaming: full streaming-service link list (same shape as
          get_release_streaming_urls, for on-demand display).
-      2. confirmed IDs: the Apple Music artist ID, SoundCloud permalink and
-         Bandcamp artist host from the artist's official URL relationships.
-         These are ground truth for search-result badges and take precedence
-         over fuzzy name-based merging from iTunes text search / SC slug
-         probing.
+      2. confirmed IDs: the Apple Music artist ID, SoundCloud permalink,
+         Bandcamp artist host and Deezer artist ID/URL from the artist's
+         official URL relationships. These are ground truth for search-result
+         badges, tracked-row confirmation and source backfill, and take
+         precedence over fuzzy name-based merging from iTunes text search / SC
+         slug probing.
 
     Returns {"streaming": [...], "itunes_artist_id": int|None,
-             "soundcloud_permalink": str|None, "bandcamp_url": str|None}.
+             "soundcloud_permalink": str|None, "bandcamp_url": str|None,
+             "deezer_id": int|None, "deezer_url": str|None}.
     """
     data = await _rate_limited_get(
         f"{BASE_URL}/artist/{mbid}",
@@ -743,6 +766,7 @@ async def get_artist_links(mbid: str) -> dict:
     itunes_artist_id: int | None = None
     soundcloud_permalink: str | None = None
     bandcamp_url: str | None = None
+    deezer_id: int | None = None
 
     for rel in relations:
         if rel.get("target-type") != "url":
@@ -777,6 +801,10 @@ async def get_artist_links(mbid: str) -> dict:
             parsed_bc = _extract_bandcamp_url(value)
             if parsed_bc:
                 bandcamp_url = parsed_bc
+        if deezer_id is None:
+            parsed_dz = _extract_deezer_artist_id(value)
+            if parsed_dz:
+                deezer_id = parsed_dz
 
     # Apple links are frequently typed generically ("streaming" or "purchase
     # for download"), which the relationship-type check above misses. The
@@ -795,6 +823,10 @@ async def get_artist_links(mbid: str) -> dict:
         "itunes_artist_id": itunes_artist_id,
         "soundcloud_permalink": soundcloud_permalink,
         "bandcamp_url": bandcamp_url,
+        "deezer_id": deezer_id,
+        "deezer_url": (
+            f"https://www.deezer.com/artist/{deezer_id}" if deezer_id else None
+        ),
     }
 
 
@@ -927,6 +959,31 @@ def _earlier_release_date(current: str, candidate: str) -> str:
     return candidate if sum(cand_known) > sum(cur_known) else current
 
 
+def _release_track_count(release: dict) -> int | None:
+    """Total tracks across a release's media (needs inc=media only)."""
+    media = release.get("media")
+    if not isinstance(media, list):
+        return None
+    total = 0
+    found = False
+    for medium in media:
+        if not isinstance(medium, dict):
+            continue
+        raw = medium.get("track-count")
+        if raw is None:
+            tracks = medium.get("tracks")
+            if isinstance(tracks, list):
+                raw = len(tracks)
+        try:
+            count = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if count > 0:
+            found = True
+            total += count
+    return total if found else None
+
+
 async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
     """Fetch all official release groups for an artist, plus the hit count.
 
@@ -943,8 +1000,9 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
     returns first could turn an already-released album into an "upcoming"
     physical pre-order.
 
-    The request includes ``media`` only to read each release's format (no
-    extra API calls; browse payload grows by roughly 10%).
+    The request includes ``media`` only to read each release's format and
+    track count (no extra API calls; browse payload grows by roughly 10%).
+    Track count lets Singles with 2+ songs offer a tracklist.
 
     Browsing /release-group instead would need fewer pages (one release group
     usually has several official releases), but that browse endpoint rejects
@@ -1004,6 +1062,7 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
                 release_date = rg.get("first-release-date", "")
 
             excluded_format = _is_excluded_release_format(release)
+            track_count = _release_track_count(release)
             existing = groups.get(rg_id)
             if existing is None:
                 groups[rg_id] = {
@@ -1016,15 +1075,34 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
                     "url": f"https://musicbrainz.org/release-group/{rg_id}",
                     "artist_mbid": mbid,  # Store artist MBID for linking
                     "credits": _extract_credits(release.get("artist-credit"), mbid),
+                    "_all_track_count": None,
+                    "_preferred_track_count": None,
+                    "_fallback_track_count": None,
                 }
                 existing = groups[rg_id]
-            existing["all_date"] = _earlier_release_date(
-                existing["all_date"], release_date
-            )
+            if track_count is not None and existing["_fallback_track_count"] is None:
+                existing["_fallback_track_count"] = track_count
+            prev_all = existing["all_date"]
+            merged_all = _earlier_release_date(prev_all, release_date)
+            if merged_all != prev_all:
+                existing["_all_track_count"] = track_count
+            elif (track_count is not None
+                  and existing["_all_track_count"] is None
+                  and release_date == merged_all):
+                existing["_all_track_count"] = track_count
+            existing["all_date"] = merged_all
             if not excluded_format:
-                existing["preferred_date"] = _earlier_release_date(
-                    existing["preferred_date"], release_date
+                prev_preferred = existing["preferred_date"]
+                merged_preferred = _earlier_release_date(
+                    prev_preferred, release_date
                 )
+                if merged_preferred != prev_preferred:
+                    existing["_preferred_track_count"] = track_count
+                elif (track_count is not None
+                      and existing["_preferred_track_count"] is None
+                      and release_date == merged_preferred):
+                    existing["_preferred_track_count"] = track_count
+                existing["preferred_date"] = merged_preferred
 
         offset += limit
         if offset >= total:
@@ -1033,8 +1111,16 @@ async def get_artist_releases_with_count(mbid: str) -> tuple[list[dict], int]:
     releases_out: list[dict] = []
     for entry in groups.values():
         entry["date"] = entry["preferred_date"] or entry["all_date"]
-        entry.pop("all_date", None)
-        entry.pop("preferred_date", None)
+        entry["track_count"] = (
+            entry["_preferred_track_count"]
+            if entry["preferred_date"]
+            else entry["_all_track_count"]
+        ) or entry["_fallback_track_count"]
+        for key in (
+            "all_date", "preferred_date",
+            "_all_track_count", "_preferred_track_count", "_fallback_track_count",
+        ):
+            entry.pop(key, None)
         releases_out.append(entry)
     return releases_out, total
 

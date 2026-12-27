@@ -32,6 +32,7 @@ ALLOWED_HOSTS = (
     "mzstatic.com",          # Apple Music / iTunes
     "sndcdn.com",            # SoundCloud
     "bcbits.com",            # Bandcamp
+    "cdn-images.dzcdn.net",  # Deezer artwork CDN
     "coverartarchive.org",   # MusicBrainz Cover Art Archive
     "archive.org",           # CAA originals redirect here
 )
@@ -43,6 +44,7 @@ SOURCE_HOSTS = {
     "itunes": ("mzstatic.com",),
     "soundcloud": ("sndcdn.com",),
     "bandcamp": ("bcbits.com",),
+    "deezer": ("cdn-images.dzcdn.net",),
     "musicbrainz": ("coverartarchive.org", "archive.org"),
 }
 
@@ -170,6 +172,48 @@ def _bandcamp_candidates(url: str, size: int | None) -> list[str]:
     return _dedupe([with_code("16"), with_code("10"), with_code("5"), url])
 
 
+def _normalize_deezer_url(url: str) -> str:
+    """Move Deezer API artwork URLs onto the public CDN host.
+
+    Deezer normally returns CDN URLs, but some stored/API responses use an
+    ``api.deezer.com`` host.  Only that exact API host is rewritten; other
+    hosts still have to pass the ordinary allowlist validation.
+    """
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or parsed.hostname not in {
+        "api.deezer.com",
+        "www.api.deezer.com",
+    }:
+        return url
+    return url.replace(parsed.hostname, "cdn-images.dzcdn.net", 1)
+
+
+def _deezer_candidates(url: str, size: int | None) -> list[str]:
+    """Build CDN variants, choosing the smallest XL/large variant that fits."""
+    url = _clean_url(_normalize_deezer_url(url), SOURCE_HOSTS["deezer"])
+    if not url:
+        return []
+    # Deezer CDN filenames normally end in 500x500, 1000x1000, or
+    # 1400x1400.  Keep the original as a fallback when the naming differs.
+    pattern = re.compile(r"/\d+x\d+(?=\.(?:jpe?g|png|webp)(?:\?|$))", re.I)
+
+    def with_size(dimensions: str) -> str:
+        return pattern.sub(f"/{dimensions}", url, count=1)
+
+    if size is None or size > 1400:
+        variants = [with_size("1400x1400"), with_size("1000x1000"), with_size("500x500")]
+    elif size > 1000:
+        variants = [with_size("1400x1400"), with_size("1000x1000"), with_size("500x500")]
+    elif size > 500:
+        variants = [with_size("1000x1000"), with_size("1400x1400"), with_size("500x500")]
+    else:
+        variants = [with_size("500x500"), with_size("1000x1000"), with_size("1400x1400")]
+    return _dedupe([*variants, url])
+
+
 # --- Image inspection -----------------------------------------------------
 
 def _sniff_content_type(data: bytes) -> str:
@@ -239,11 +283,19 @@ def image_dimensions(data: bytes) -> tuple[int, int] | None:
 
 # --- Fetch ----------------------------------------------------------------
 
-async def _fetch(url: str) -> tuple[bytes, str] | None:
-    """Download one image, enforcing the size cap. None on any failure."""
+async def _fetch(
+    url: str, hosts: tuple[str, ...] = ALLOWED_HOSTS
+) -> tuple[bytes, str] | None:
+    """Download one image, enforcing the size cap and redirect allowlist."""
     try:
+        if not _clean_url(url, hosts):
+            return None
         async with _get_client().stream("GET", url) as resp:
             if resp.status_code != 200:
+                return None
+            # httpx follows redirects automatically; validate the final URL so
+            # a trusted provider cannot redirect the server to an arbitrary host.
+            if not _clean_url(str(resp.url), hosts):
                 return None
             declared = (resp.headers.get("content-type") or "").split(";")[0]
             declared = declared.strip().lower()
@@ -282,7 +334,7 @@ async def resolve(
     kept. Providers that can generate any size (iTunes) need one request.
     """
     source = (source or "").strip().lower()
-    raw_url = (artwork_url or "").strip()
+    raw_url = _normalize_deezer_url((artwork_url or "").strip())
     artwork_url = _clean_url(raw_url)
     if not source and artwork_url:
         source = _infer_source(artwork_url)
@@ -297,6 +349,8 @@ async def resolve(
         urls = _soundcloud_candidates(artwork_url, size)
     elif source == "bandcamp" and artwork_url:
         urls = _bandcamp_candidates(artwork_url, size)
+    elif source == "deezer" and artwork_url:
+        urls = _deezer_candidates(artwork_url, size)
     else:
         return None
 
@@ -309,9 +363,11 @@ async def resolve(
         or (source == "musicbrainz" and size is not None and size > 1200)
         or (source == "soundcloud" and size is not None and size > 500)
         or (source == "bandcamp" and size is not None and size > 700)
+        or (source == "deezer" and (size is None or size > 1400))
     )
+    allowed_hosts = SOURCE_HOSTS.get(source, ALLOWED_HOSTS)
     for url in urls[:MAX_ATTEMPTS]:
-        fetched = await _fetch(url)
+        fetched = await _fetch(url, allowed_hosts)
         if not fetched:
             continue
         data, content_type = fetched
