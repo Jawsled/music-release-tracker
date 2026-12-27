@@ -328,10 +328,13 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .release-artist-filter { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; border-radius: 3px; transition: color 0.2s; }
 .release-artist-filter:hover { color: var(--text); text-decoration: underline; }
 .release-artist-filter:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.release-collab-artists { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.35rem; row-gap: 0.05rem; }
+.release-collab-sep { color: var(--text-dim); font-size: 0.82em; line-height: 1; }
 
 /* Plain text link in release actions */
 .release-actions a { color: var(--text-dim); text-decoration: none; font-size: 0.82rem; transition: color 0.2s; }
 .release-actions a:hover { color: var(--text-soft); }
+.release-source-links { display: flex; align-items: center; gap: 0.2rem; }
 .release-actions .release-source-link { display: inline-flex; align-items: center; padding: 0.2rem; border-radius: 4px; transition: background 0.2s; }
 .release-actions .release-source-link:hover { background: rgba(var(--overlay-rgb), 0.08); }
 .release-actions .release-source-link img { width: 32px; height: 32px; opacity: 0.82; }

@@ -7,7 +7,7 @@ Local-first web app that tracks new releases from MusicBrainz, iTunes, Bandcamp,
 ## Features
 
 - **Search and add artists:** Search by name, or paste an MBID or a MusicBrainz, Apple Music, Spotify, Deezer, Bandcamp or SoundCloud URL. Tidal, Qobuz, Amazon Music and YouTube links also resolve through MusicBrainz URL relationships. Preview before you add.
-- **Release feed:** Timeline of albums, EPs, singles and other releases. Search, filter by artist, type, date, unseen or hidden, and sort by date, recently added or artist.
+- **Release feed:** Timeline of albums, EPs, singles and other releases. Search, filter by artist, type, date, unseen or hidden, and sort by date, recently added or artist. Collaborations that appear under multiple tracked artists are folded into one visual card without changing stored rows.
 - **Tracklists and streaming links:** Tracklists (with durations and featured credits) for albums, EPs and Singles with 2+ tracks (e.g. multi-song iTunes Singles), plus streaming links from the MusicBrainz release page. Deezer album/single metadata and tracklists are included when Deezer is enabled. Singles appearing on an album/EP tracklist get a `SINGLE` badge.
 - **Dedup:** Every enabled source is fetched, then duplicates are hidden instead of skipped. Your source priority decides which copy survives (default MusicBrainz > iTunes > Bandcamp > SoundCloud > Deezer); album/EP are treated as one family. Reorder sources in Settings > Dedup / Maintenance; changing priority re-checks old automatic duplicates. See [Hidden releases](#hidden-releases).
 - **New release checks:** "Check All Artists" scans tracked, non-archived artists and badges new finds `UNSEEN`. Checks can be paused, resumed, and logged to the Scan Logs panel.
@@ -70,7 +70,8 @@ When you first add an artist, existing releases are imported as already seen: on
 - **Timeline:** Release dates sort newest-first within both sections: upcoming releases appear above the `Today` divider with the latest dates first, followed by today and past releases. Partial dates (`2026-11`, `2027`) sort by the start of their period.
 - **Filters:** Artist dropdown, release-type chips, title/artist search, Upcoming and This month toggles, sort by date, recently added or artist. Filters persist in localStorage and the URL hash.
 - **Check:** Checks the artists selected in the dropdown. Progress, failures and a summary appear in the popup.
-- **Unseen / hidden:** `UNSEEN` means newly added to the database, regardless of release date. The Hidden only filter lists manual hides and dedup hides, with the reason and an Unhide action.
+- **Collaborations:** Visible copies of the same release under two or more tracked artists fold into a single card. Copies match by a shared platform ID (MusicBrainz release group, iTunes collection, Deezer album, Bandcamp item, or SoundCloud playlist/track) or, without a shared ID, by normalized title + exact release date + release type when no source conflicts. Within a combined card the configured source priority picks the displayed copy: copies from lower-priority sources are absorbed into the card — still included for artist labels, unseen state and card actions, but visually suppressed so they add neither a separate card nor a second source icon. The card lists every artist as a clickable filter in the source release's credit order (using stored MusicBrainz credit ordering; earliest-stored order when only two artists give no pairwise hint), combines credits and cover fallback, dedupes source links, and unions unseen state; hide and mark-seen actions apply to all grouped rows only when clicked. This is display-only: no rows are merged or hidden in the database (each tracked artist keeps its own stored entry), and Hidden only stays one row per copy.
+- **Unseen / hidden:** `UNSEEN` means newly added to the database, regardless of release date. The Hidden only filter lists manual hides and dedup hides, with the reason and an Unhide action; it is not folded into collaboration cards.
 - **Tracklist and cover art:** Tracklists for everything but one-track Singles, with a copy button. Multi-song Singles show the same Tracklist expander as albums/EPs. Click a cover to download it at 500, 1000, 1500 or 2000 px (1000 preselected).
 - **Calendar export:** The Calendar (.ics) link downloads upcoming visible releases matching the current filters. Only full `YYYY-MM-DD` dates become events.
 - **Keyboard:** `/` focuses search, `c` toggles the check popup, `1`/`2` switch to Feed/Artists, `?` lists shortcuts, `Esc` closes panels.
@@ -211,3 +212,7 @@ Icons by [thesvg.org](https://thesvg.org), [simpleicons.org](https://simpleicons
 
 - The original release by Katemptiness was co-authored with Claude.
 - This fork contains bugfixes and feature additions assisted by Qwen3.6, Qwen3.8 and Muse Glimmer 1.5.
+
+## Disclaimer
+> - This project is not affiliated with, or endorsed by any of the database providers, streaming platforms, or other entities.
+> - This project does NOT offer ability to download soundtracks in any shape or form. The sole aim of this project is to make it easy for its users to track and manage a their own database of releases.

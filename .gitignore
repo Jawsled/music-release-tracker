@@ -7,8 +7,6 @@ BACKUP/
 .tmp-verify/
 .tmp-verify2/
 .cpu-test/
-verify_dedup_fallback.py
-verify_webhook_dedup.py
 
 # dbs (personal data)
 *.db

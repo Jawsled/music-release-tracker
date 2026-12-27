@@ -614,7 +614,7 @@ check("generate: LLM keeper ignored, source priority wins",
       and sugg[0]["hide_release"] == ek_it,
       repr(sugg))
 
-# choose_direction unit checks (fixed priority + restored-copy protection)
+# choose_direction unit checks (default priority + restored-copy protection)
 cd_dir = dedup_ai.choose_direction(db.get_release_with_artist(ek_it),
                                    db.get_release_with_artist(ek_mb))
 check("choose_direction: itunes vs musicbrainz keeps mb",
@@ -1071,7 +1071,7 @@ sysp = app._assistant_system_prompt()
 check("assistant prompt requires dedup proposal cards",
       "propose_dedup_hide" in sysp
       and "Never auto-hide" in sysp
-      and "do not mention priority rules" in sysp)
+      and "do not mention the configured source priority order" in sysp)
 
 pbody = app.DedupProposalConfirmRequest(release_a_id=pd_mb, release_b_id=pd_it)
 cres2 = asyncio.run(app.confirm_dedup_proposal(pbody))
@@ -1190,6 +1190,721 @@ check("assistant turn: proposal card in trace",
 check("assistant turn: proposal did not auto-hide",
       rel_row(lp_it)["is_visible"] == 1
       and rel_row(lp_mb)["is_visible"] == 1)
+
+# =====================================================================
+print("\n=== 13. configurable source priority + re-evaluation ===")
+from starlette.requests import Request  # noqa: E402
+
+
+async def _req_json(method, payload):
+    payload_bytes = json.dumps(payload).encode()
+    sent = [False]
+
+    async def receive():
+        if not sent[0]:
+            sent[0] = True
+            return {"type": "http.request", "body": payload_bytes,
+                    "more_body": False}
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "method": method, "path": "/",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    return Request(scope, receive)
+
+
+# ---- defaults, validation, persistence/cache ----
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+check("priority: default order",
+      db.get_source_priority() == [
+          "musicbrainz", "itunes", "bandcamp", "soundcloud", "deezer"])
+check("priority: default ranks + unknown last",
+      db.source_priority("musicbrainz") < db.source_priority("itunes")
+      < db.source_priority("bandcamp") < db.source_priority("soundcloud")
+      < db.source_priority("deezer")
+      and db.source_priority("mystery") == len(db.KNOWN_SOURCES)
+      and db.source_priority("MUSICBRAINZ") == 0)
+for sp_label, sp_value in (
+    ("non-list", {"musicbrainz": 0}),
+    ("string", "musicbrainz"),
+    ("unknown", ["musicbrainz", "spotify"]),
+    ("duplicate", ["musicbrainz", "musicbrainz"]),
+    ("non-string", ["musicbrainz", 3]),
+):
+    try:
+        db.clean_source_priority(sp_value)
+        sp_rejected = False
+    except ValueError:
+        sp_rejected = True
+    check(f"priority validation rejects {sp_label}", sp_rejected)
+check("priority validation normalizes + appends missing",
+      db.clean_source_priority(["  Deezer ", "ITUNES"])
+      == ["deezer", "itunes", "musicbrainz", "bandcamp", "soundcloud"])
+sp_custom = db.set_source_priority(
+    ["deezer", "soundcloud", "itunes", "bandcamp"])
+check("priority persist appends missing + refreshes ranks",
+      sp_custom == ["deezer", "soundcloud", "itunes", "bandcamp",
+                    "musicbrainz"]
+      and db.source_priority("deezer") < db.source_priority("soundcloud")
+      < db.source_priority("itunes") < db.source_priority("bandcamp")
+      < db.source_priority("musicbrainz"))
+db.set_meta("setting_source_priority", "{bad json")
+check("priority invalid stored JSON falls back to defaults",
+      db.get_source_priority() == db.DEFAULT_SOURCE_PRIORITY)
+db.set_meta("setting_source_priority", json.dumps(["deezer"]))
+check("priority partial stored list appends defaults",
+      db.get_source_priority() == [
+          "deezer", "musicbrainz", "itunes", "bandcamp", "soundcloud"])
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+
+# ---- settings endpoints ----
+sp_get = asyncio.run(app.get_source_priority())
+check("priority GET returns order + defaults",
+      sp_get["priority"] == db.DEFAULT_SOURCE_PRIORITY
+      and sp_get["defaults"] == db.DEFAULT_SOURCE_PRIORITY, repr(sp_get))
+sp_req = asyncio.run(_req_json("PUT", {"priority": ["bogus"]}))
+sp_res = asyncio.run(app.put_source_priority(sp_req))
+check("priority PUT rejects invalid without persisting",
+      sp_res.get("status") == "error"
+      and "unknown source" in sp_res.get("message", "")
+      and db.get_source_priority() == db.DEFAULT_SOURCE_PRIORITY, repr(sp_res))
+sp_req = asyncio.run(_req_json("PUT", {"priority": ["itunes", "musicbrainz"]}))
+sp_res = asyncio.run(app.put_source_priority(sp_req))
+check("priority PUT persists + runs global dedupe",
+      sp_res.get("status") == "ok"
+      and sp_res.get("priority") == [
+          "itunes", "musicbrainz", "bandcamp", "soundcloud", "deezer"]
+      and "hidden" in (sp_res.get("dedupe") or {})
+      and db.get_meta("dedup_priority_applied")
+      == json.dumps(db.get_source_priority()), repr(sp_res))
+sp_res = asyncio.run(app.save_settings(asyncio.run(_req_json(
+    "POST", {"source_priority": "garbage", "theme": "warm"}))))
+check("priority skipped by generic settings POST",
+      sp_res.get("status") == "ok"
+      and db.get_source_priority() == [
+          "itunes", "musicbrainz", "bandcamp", "soundcloud", "deezer"])
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+
+# ---- stale tracking ----
+check("priority fresh after global pass", not app._dedup_priority_stale())
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+check("priority stale after direct change", app._dedup_priority_stale())
+sp_scope_artist = mk_artist("Priority Scope Artist")
+asyncio.run(app._dedupe_releases(artist_id=sp_scope_artist))
+check("priority scoped pass does not mark applied globally",
+      app._dedup_priority_stale())
+asyncio.run(app._dedupe_releases())
+check("priority global pass clears stale", not app._dedup_priority_stale())
+db.get_db().execute(
+    "DELETE FROM meta WHERE key = 'dedup_priority_applied'")
+db.get_db().commit()
+check("priority missing meta stale only when non-default",
+      app._dedup_priority_stale())
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+check("priority missing meta + default not stale",
+      not app._dedup_priority_stale())
+
+# ---- title pass re-evaluation + protection ----
+sp_t = mk_artist("Priority Title Artist")
+sp_t_mb = mk_release("musicbrainz", "Amber Sky", "Album", "2024-06-01", sp_t)
+sp_t_it = mk_release("itunes", "Amber Sky", "Album", "2024-06-01", sp_t)
+asyncio.run(app._dedupe_releases())
+check("priority title default hides itunes",
+      rel_row(sp_t_mb)["is_visible"] == 1
+      and rel_row(sp_t_it)["is_visible"] == 0
+      and rel_row(sp_t_it)["hidden_reason"] == db.HIDE_REASON_DEDUP_TITLE
+      and rel_row(sp_t_it)["duplicate_of"] == sp_t_mb,
+      repr(rel_row(sp_t_it)))
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+sp_dres = asyncio.run(app._dedupe_releases())
+check("priority title swap restores itunes + hides MB",
+      rel_row(sp_t_it)["is_visible"] == 1
+      and rel_row(sp_t_it)["hidden_reason"] == ""
+      and rel_row(sp_t_mb)["is_visible"] == 0
+      and rel_row(sp_t_mb)["hidden_reason"] == db.HIDE_REASON_DEDUP_TITLE
+      and rel_row(sp_t_mb)["duplicate_of"] == sp_t_it
+      and sp_dres["hidden"] >= 1 and sp_dres["restored"] >= 1,
+      repr((sp_dres, rel_row(sp_t_mb), rel_row(sp_t_it))))
+
+sp_m = mk_artist("Priority Manual Artist")
+sp_m_mb = mk_release("musicbrainz", "Quiet Harbor", "Album",
+                     "2024-06-01", sp_m)
+sp_m_it = mk_release("itunes", "Quiet Harbor", "Album", "2024-06-01", sp_m)
+db.set_release_visible(sp_m_it, False)
+asyncio.run(app._dedupe_releases())
+check("priority manual hidden row untouched",
+      rel_row(sp_m_it)["is_visible"] == 0
+      and rel_row(sp_m_it)["hidden_reason"] == db.HIDE_REASON_MANUAL
+      and rel_row(sp_m_mb)["is_visible"] == 1)
+
+sp_r = mk_artist("Priority Restored Title Artist")
+sp_r_mb = mk_release("musicbrainz", "Silver Lining", "Album",
+                     "2024-06-01", sp_r)
+sp_r_it = mk_release("itunes", "Silver Lining", "Album",
+                     "2024-06-01", sp_r)
+db.hide_release_as_duplicate(sp_r_it, db.HIDE_REASON_DEDUP_TITLE, sp_r_mb)
+db.set_release_visible(sp_r_it, True)
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+check("priority restored title copy stays visible",
+      rel_row(sp_r_it)["is_visible"] == 1
+      and rel_row(sp_r_it)["dedup_ignored"] == 1,
+      repr(rel_row(sp_r_it)))
+
+# ---- AI direction + confirmed re-evaluation ----
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+sp_ai = mk_artist("Priority AI Order Artist")
+sp_ai_mb = mk_release("musicbrainz", "Orbit Sessions", "Album",
+                      "2024-06-01", sp_ai)
+sp_ai_it = mk_release("itunes", "Orbit", "Album", "2024-06-01", sp_ai)
+sp_dir = dedup_ai.choose_direction(rel_row(sp_ai_mb), rel_row(sp_ai_it))
+check("priority choose_direction follows custom order",
+      sp_dir is not None and sp_dir[0]["id"] == sp_ai_mb
+      and sp_dir[1]["id"] == sp_ai_it, repr(sp_dir))
+sp_prop = assistant_tools.execute_tool("propose_dedup_hide", {
+    "release_a_id": sp_ai_mb, "release_b_id": sp_ai_it,
+})
+check("priority proposal follows custom order",
+      ((sp_prop.get("proposal") or {}).get("hide") or {}).get("release_id")
+      == sp_ai_mb
+      and ((sp_prop.get("proposal") or {}).get("keeper")
+           or {}).get("release_id") == sp_ai_it, repr(sp_prop))
+
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+sp_c = mk_artist("Priority Confirmed AI Artist")
+sp_c_mb = mk_release("musicbrainz", "Lantern Glow", "Album",
+                     "2024-07-01", sp_c)
+sp_c_it = mk_release("itunes", "Lantern", "Album", "2024-07-01", sp_c)
+sp_cres = app._confirm_dedup_hide(None, sp_c_mb, sp_c_it)
+check("priority confirmed AI default hides itunes",
+      sp_cres.get("status") == "ok"
+      and rel_row(sp_c_it)["is_visible"] == 0
+      and rel_row(sp_c_it)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_c_it)["duplicate_of"] == sp_c_mb, repr(sp_cres))
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+sp_dres = asyncio.run(app._dedupe_releases())
+check("priority confirmed AI pair swaps on change",
+      rel_row(sp_c_it)["is_visible"] == 1
+      and rel_row(sp_c_it)["hidden_reason"] == ""
+      and rel_row(sp_c_it)["duplicate_of"] is None
+      and rel_row(sp_c_mb)["is_visible"] == 0
+      and rel_row(sp_c_mb)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_c_mb)["duplicate_of"] == sp_c_it
+      and sp_dres["hidden"] >= 1 and sp_dres["restored"] >= 1,
+      repr((sp_dres, rel_row(sp_c_mb), rel_row(sp_c_it))))
+
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+sp_s = mk_artist("Priority Confirmed Suggestion Artist")
+sp_s_mb = mk_release("musicbrainz", "Velvet Tide", "Album",
+                     "2024-07-01", sp_s)
+sp_s_it = mk_release("itunes", "Velvet", "Album", "2024-07-01", sp_s)
+sp_sid = db.create_dedup_suggestion(
+    artist_id=sp_s, hide_release=sp_s_mb, keeper_release=sp_s_it,
+    confidence=0.8, reason="Same release.")
+sp_sres = app._confirm_dedup_hide(sp_sid, None, None)
+check("priority confirm suggestion hides computed loser",
+      sp_sres.get("status") == "ok"
+      and rel_row(sp_s_it)["is_visible"] == 0
+      and db.get_dedup_suggestion(sp_sid)["hide_release"] == sp_s_it
+      and db.get_dedup_suggestion(sp_sid)["keeper_release"] == sp_s_mb,
+      repr((sp_sres, db.get_dedup_suggestion(sp_sid))))
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+asyncio.run(app._dedupe_releases())
+sp_srow = db.get_dedup_suggestion(sp_sid)
+check("priority confirmed suggestion swaps + rewrites direction",
+      rel_row(sp_s_mb)["is_visible"] == 0
+      and rel_row(sp_s_mb)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_s_it)["is_visible"] == 1
+      and sp_srow["status"] == db.DEDUP_SUGGESTION_CONFIRMED
+      and sp_srow["hide_release"] == sp_s_mb
+      and sp_srow["keeper_release"] == sp_s_it,
+      repr((sp_srow, rel_row(sp_s_mb), rel_row(sp_s_it))))
+
+# Reversed target slot already occupied -> direction update returns False
+# without raising, hidden state still swaps correctly.
+sp_u = mk_artist("Priority Unique Collision Artist")
+sp_u_mb = mk_release("musicbrainz", "Frost Byte", "Album",
+                     "2024-07-01", sp_u)
+sp_u_it = mk_release("itunes", "Frost", "Album", "2024-07-01", sp_u)
+db.create_dedup_suggestion(
+    artist_id=sp_u, hide_release=sp_u_it, keeper_release=sp_u_mb,
+    confidence=0.4, reason="blocker")
+sp_conf = db.create_dedup_suggestion(
+    artist_id=sp_u, hide_release=sp_u_mb, keeper_release=sp_u_it,
+    confidence=0.6, reason="confirmed old")
+db.set_dedup_suggestion_status(sp_conf, db.DEDUP_SUGGESTION_CONFIRMED)
+db.set_dedup_pair_decision(sp_u, sp_u_mb, sp_u_it,
+                           db.DEDUP_PAIR_DECISION_CONFIRMED, origin="ai")
+db.hide_release_as_duplicate(sp_u_mb, db.HIDE_REASON_DEDUP_AI, sp_u_it)
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+check("priority UNIQUE collision tolerated while swapping state",
+      rel_row(sp_u_mb)["is_visible"] == 1
+      and rel_row(sp_u_it)["is_visible"] == 0
+      and rel_row(sp_u_it)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_u_it)["duplicate_of"] == sp_u_mb,
+      repr((rel_row(sp_u_mb), rel_row(sp_u_it))))
+
+# Legacy row with no decision/suggestion (duplicate_of fallback)
+sp_l = mk_artist("Priority Legacy AI Artist")
+sp_l_mb = mk_release("musicbrainz", "Cinder Path", "Album",
+                     "2024-07-01", sp_l)
+sp_l_it = mk_release("itunes", "Cinder", "Album", "2024-07-01", sp_l)
+db.hide_release_as_duplicate(sp_l_it, db.HIDE_REASON_DEDUP_AI, sp_l_mb)
+db.set_source_priority(["deezer", "itunes", "musicbrainz",
+                        "bandcamp", "soundcloud"])
+asyncio.run(app._dedupe_releases())
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+asyncio.run(app._dedupe_releases())
+check("priority legacy dedup_ai row re-evaluated",
+      rel_row(sp_l_it)["is_visible"] == 1
+      and rel_row(sp_l_mb)["is_visible"] == 0
+      and rel_row(sp_l_mb)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_l_mb)["duplicate_of"] == sp_l_it,
+      repr((rel_row(sp_l_mb), rel_row(sp_l_it))))
+
+# Restored AI loser is protected; both restored stay visible
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+sp_p = mk_artist("Priority Protected AI Artist")
+sp_p_mb = mk_release("musicbrainz", "Maple Drift", "Album",
+                     "2024-07-01", sp_p)
+sp_p_it = mk_release("itunes", "Maple", "Album", "2024-07-01", sp_p)
+db.hide_release_as_duplicate(sp_p_it, db.HIDE_REASON_DEDUP_AI, sp_p_mb)
+db.set_dedup_pair_decision(sp_p, sp_p_mb, sp_p_it,
+                           db.DEDUP_PAIR_DECISION_CONFIRMED, origin="ai")
+db.set_release_visible(sp_p_it, True)
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+asyncio.run(app._dedupe_releases())
+check("priority restored AI copy protected",
+      rel_row(sp_p_it)["is_visible"] == 1
+      and rel_row(sp_p_it)["dedup_ignored"] == 1
+      and rel_row(sp_p_mb)["is_visible"] == 0
+      and rel_row(sp_p_mb)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI,
+      repr((rel_row(sp_p_it), rel_row(sp_p_mb))))
+db.set_release_visible(sp_p_mb, True)
+db.set_source_priority(["deezer", "musicbrainz", "itunes",
+                        "bandcamp", "soundcloud"])
+asyncio.run(app._dedupe_releases())
+check("priority both restored AI copies visible",
+      rel_row(sp_p_it)["is_visible"] == 1
+      and rel_row(sp_p_mb)["is_visible"] == 1)
+
+sp_skip = mk_artist("Priority Skip Manual AI Artist")
+sp_skip_mb = mk_release("musicbrainz", "Umbra Lane", "Album",
+                        "2024-07-01", sp_skip)
+sp_skip_it = mk_release("itunes", "Umbra", "Album", "2024-07-01", sp_skip)
+db.set_dedup_pair_decision(sp_skip, sp_skip_mb, sp_skip_it,
+                           db.DEDUP_PAIR_DECISION_CONFIRMED, origin="ai")
+db.set_release_visible(sp_skip_it, False)
+db.set_source_priority(["itunes", "musicbrainz", "bandcamp",
+                        "soundcloud", "deezer"])
+asyncio.run(app._dedupe_releases())
+check("priority manual hidden AI pair participant untouched",
+      rel_row(sp_skip_it)["is_visible"] == 0
+      and rel_row(sp_skip_it)["hidden_reason"] == db.HIDE_REASON_MANUAL
+      and rel_row(sp_skip_mb)["is_visible"] == 1)
+
+# Chained title + AI: old C hidden B by title, AI hid A under B; new order
+# favors A above both -> A restored, B re-tagged under the AI pair.
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+sp_ch = mk_artist("Priority Chain Artist")
+sp_ch_c = mk_release("musicbrainz", "Lantern", "Album",
+                     "2024-09-01", sp_ch)
+sp_ch_b = mk_release("itunes", "Lantern", "Album", "2024-09-01", sp_ch)
+sp_ch_a = mk_release("bandcamp", "Lantern Glow", "Album",
+                     "2024-09-01", sp_ch)
+db.set_dedup_pair_decision(sp_ch, sp_ch_a, sp_ch_b,
+                           db.DEDUP_PAIR_DECISION_CONFIRMED, origin="ai")
+db.hide_release_as_duplicate(sp_ch_a, db.HIDE_REASON_DEDUP_AI, sp_ch_b)
+asyncio.run(app._dedupe_releases())
+check("priority chain baseline",
+      rel_row(sp_ch_c)["is_visible"] == 1
+      and rel_row(sp_ch_b)["hidden_reason"] == db.HIDE_REASON_DEDUP_TITLE
+      and rel_row(sp_ch_a)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI)
+db.set_source_priority(["bandcamp", "musicbrainz", "itunes",
+                        "soundcloud", "deezer"])
+asyncio.run(app._dedupe_releases())
+check("priority chain restores AI copy above title-hidden keeper",
+      rel_row(sp_ch_a)["is_visible"] == 1
+      and rel_row(sp_ch_c)["is_visible"] == 1
+      and rel_row(sp_ch_b)["is_visible"] == 0
+      and rel_row(sp_ch_b)["hidden_reason"] == db.HIDE_REASON_DEDUP_AI
+      and rel_row(sp_ch_b)["duplicate_of"] == sp_ch_a,
+      repr((rel_row(sp_ch_a), rel_row(sp_ch_b), rel_row(sp_ch_c))))
+
+# Tracklist pass remains intact across priority changes; policy bumped.
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+sp_tr = mk_artist("Priority Tracklist Artist")
+sp_tr_album = mk_release("musicbrainz", "Deep Current", "Album",
+                         "2024-08-01", sp_tr,
+                         track_titles=["Breakwater", "Second Wind"])
+sp_tr_single = mk_release("soundcloud", "Breakwater", "Single",
+                          "2024-08-01", sp_tr)
+asyncio.run(app._dedupe_releases())
+db.set_source_priority(["soundcloud", "musicbrainz", "itunes",
+                        "bandcamp", "deezer"])
+asyncio.run(app._dedupe_releases())
+check("priority tracklist dedup still hides album track",
+      rel_row(sp_tr_album)["is_visible"] == 1
+      and rel_row(sp_tr_single)["is_visible"] == 0
+      and rel_row(sp_tr_single)["hidden_reason"] == db.HIDE_REASON_DEDUP_TRACK,
+      repr(rel_row(sp_tr_single)))
+check("priority dedup policy version bumped", app.DEDUP_POLICY_VERSION == 6)
+db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+asyncio.run(app._dedupe_releases())
+
+# =====================================================================
+print("\n=== 14. visual collaboration grouping ===")
+# =====================================================================
+from fastapi import Response as FastAPIResponse  # noqa: E402
+
+
+def call_list_releases(**overrides):
+    params = dict(
+        response=FastAPIResponse(),
+        artist_id=None,
+        type=None,
+        unseen_only=False,
+        include_hidden=False,
+        hidden_only=False,
+        hidden_reason="",
+        q="",
+        when="",
+        source="",
+        unseen_bucket="",
+        sort="date",
+        limit=60,
+        cursor="",
+        favorites=False,
+    )
+    params.update(overrides)
+    response = params["response"]
+    result = asyncio.run(app.list_releases(**params))
+    return result, response
+
+
+collab_a = mk_artist("Collab Alpha Artist")
+collab_b = mk_artist("Collab Beta Artist")
+collab_c = mk_artist("Collab Gamma Artist")
+collab_mb = "11111111-2222-4333-8444-555555555555"
+collab_a_mb = mk_release(
+    "musicbrainz", "Verify Collab Moon", "Single", "2024-05-01", collab_a,
+    mbid=collab_mb, credits='[{"name": "Collab Beta Artist"}]',
+)
+collab_b_mb = mk_release(
+    "musicbrainz", "Verify Collab Moon", "Single", "2024-05-01", collab_b,
+    mbid=collab_mb, credits='[{"name": "Collab Alpha Artist"}]',
+)
+rows, resp = call_list_releases(q="Verify Collab Moon")
+check(
+    "collab API folds same-MBID cross-artist copies",
+    len(rows) == 1
+    and len(rows[0].get("collab_members") or []) == 2
+    and {m["artist_id"] for m in rows[0]["collab_members"]}
+    == {collab_a, collab_b}
+    and resp.headers["X-Total-Count"] == "1",
+    repr(rows),
+)
+check(
+    "collab folding leaves DB rows visible and untouched",
+    all(
+        rel_row(rid)["is_visible"] == 1
+        and rel_row(rid)["duplicate_of"] is None
+        and rel_row(rid)["hidden_reason"] == ""
+        for rid in (collab_a_mb, collab_b_mb)
+    ),
+    repr((rel_row(collab_a_mb), rel_row(collab_b_mb))),
+)
+
+# A strong-key group absorbs an extra lower-priority platform copy (e.g.
+# iTunes under one of the MB artists), but displays only its winning source.
+collab_strong_mix_mbid = "11111111-2222-4333-8444-555555555550"
+collab_mix_a_mb = mk_release(
+    "musicbrainz", "Verify Collab Strong Mix", "Single", "2024-06-05",
+    collab_a, mbid=collab_strong_mix_mbid,
+)
+collab_mix_b_mb = mk_release(
+    "musicbrainz", "Verify Collab Strong Mix", "Single", "2024-06-05",
+    collab_b, mbid=collab_strong_mix_mbid,
+)
+collab_mix_a_it = mk_release(
+    "itunes", "Verify Collab Strong Mix - Single", "Single", "2024-06-05",
+    collab_a, mbid="6849000001", itunes_collection_id="6849000001",
+)
+rows, resp = call_list_releases(q="Verify Collab Strong Mix")
+grouped_rows = [r for r in rows if r.get("collab_members")]
+mix_members = grouped_rows[0]["collab_members"] if grouped_rows else []
+check(
+    "collab group absorbs lower-priority platform copy but displays one source",
+    len(rows) == 1
+    and resp.headers["X-Total-Count"] == "1"
+    and rows[0]["source"] == "musicbrainz"
+    and rows[0]["id"] in (collab_mix_a_mb, collab_mix_b_mb)
+    and {m["id"] for m in mix_members}
+    == {collab_mix_a_mb, collab_mix_b_mb, collab_mix_a_it}
+    and {m["id"] for m in mix_members if m["collab_suppressed"]}
+    == {collab_mix_a_it}
+    and all(
+        rel_row(rid)["is_visible"] == 1 and rel_row(rid)["hidden_reason"] == ""
+        for rid in (collab_mix_a_mb, collab_mix_b_mb, collab_mix_a_it)
+    ),
+    repr(rows),
+)
+
+# Changing source priority flips which copy represents the same group; the
+# other source copies remain stored/visible but visually suppressed.
+db.set_source_priority(
+    ["itunes", "musicbrainz", "bandcamp", "soundcloud", "deezer"]
+)
+try:
+    rows, resp = call_list_releases(q="Verify Collab Strong Mix")
+    flip_members = rows[0]["collab_members"] if rows and rows[0].get("collab_members") else []
+    check(
+        "collab card representative follows source priority without DB changes",
+        len(rows) == 1
+        and resp.headers["X-Total-Count"] == "1"
+        and rows[0]["source"] == "itunes"
+        and rows[0]["id"] == collab_mix_a_it
+        and {m["id"] for m in flip_members if m["collab_suppressed"]}
+        == {collab_mix_a_mb, collab_mix_b_mb}
+        and all(
+            rel_row(rid)["is_visible"] == 1
+            for rid in (collab_mix_a_mb, collab_mix_b_mb, collab_mix_a_it)
+        ),
+        repr(rows),
+    )
+finally:
+    db.set_source_priority(db.DEFAULT_SOURCE_PRIORITY)
+
+# Source credit order beats feed/first-seen order when three artists' credit
+# rows provide pairwise constraints: source order Gamma -> Alpha -> Beta.
+collab_order_mbid = "11111111-2222-4333-8444-555555555554"
+mk_release(
+    "musicbrainz", "Verify Collab Ordered", "Single", "2024-06-06",
+    collab_a, mbid=collab_order_mbid,
+    credits='[{"name": "Collab Gamma Artist"}, {"name": "Collab Beta Artist"}]',
+)
+mk_release(
+    "musicbrainz", "Verify Collab Ordered", "Single", "2024-06-06",
+    collab_b, mbid=collab_order_mbid,
+    credits='[{"name": "Collab Gamma Artist"}, {"name": "Collab Alpha Artist"}]',
+)
+mk_release(
+    "musicbrainz", "Verify Collab Ordered", "Single", "2024-06-06",
+    collab_c, mbid=collab_order_mbid,
+    credits='[{"name": "Collab Alpha Artist"}, {"name": "Collab Beta Artist"}]',
+)
+rows, resp = call_list_releases(q="Verify Collab Ordered")
+ordered_names = []
+if rows:
+    for member in rows[0].get("collab_members") or []:
+        if member["artist_name"] not in ordered_names:
+            ordered_names.append(member["artist_name"])
+check(
+    "collab members follow source artist-credit order",
+    len(rows) == 1
+    and resp.headers["X-Total-Count"] == "1"
+    and ordered_names
+    == ["Collab Gamma Artist", "Collab Alpha Artist", "Collab Beta Artist"],
+    repr((ordered_names, rows)),
+)
+
+# Cross-source copies: normalized title (trailing "- Single" ignored) + same
+# date/type under different artists fold even without a shared platform ID.
+collab_cross_dz = mk_release(
+    "deezer", "Verify Cross Collab (Remix)", "Single", "2024-06-02", collab_a,
+    deezer_album_id=880011,
+)
+collab_cross_mb = mk_release(
+    "musicbrainz", "Verify Cross Collab (Remix) - Single", "Single",
+    "2024-06-02", collab_b, mbid="11111111-2222-4333-8444-666666666666",
+)
+rows, resp = call_list_releases(q="Verify Cross Collab")
+cross_members = rows[0].get("collab_members") or [] if rows else []
+check(
+    "collab API folds cross-source title/date/type copies",
+    len(rows) == 1
+    and len(cross_members) == 2
+    and {m["source"] for m in cross_members} == {"deezer", "musicbrainz"}
+    and rows[0]["source"] == "musicbrainz"
+    and {m["id"] for m in cross_members if m["collab_suppressed"]}
+    == {collab_cross_dz}
+    and resp.headers["X-Total-Count"] == "1",
+    repr(rows),
+)
+
+# Same source but different canonical IDs = two distinct releases, even when
+# title/date/type match (e.g. two artists releasing same-named singles).
+collab_split_a = mk_release(
+    "musicbrainz", "Verify Collab Split", "Single", "2024-06-03", collab_a,
+    mbid="11111111-2222-4333-8444-777777777777",
+)
+collab_split_b = mk_release(
+    "musicbrainz", "Verify Collab Split", "Single", "2024-06-03", collab_b,
+    mbid="11111111-2222-4333-8444-888888888888",
+)
+rows, resp = call_list_releases(q="Verify Collab Split")
+check(
+    "collab API keeps same-source distinct IDs separate",
+    len(rows) == 2
+    and all(not r.get("collab_members") for r in rows)
+    and resp.headers["X-Total-Count"] == "2",
+    repr(rows),
+)
+
+# A conflicting same-source pair blocks cross-source folding in that bucket,
+# even when a third copy lives on another platform.
+collab_conf_a = mk_release(
+    "musicbrainz", "Verify Collab Conflict", "Single", "2024-06-04", collab_a,
+    mbid="11111111-2222-4333-8444-999999999991",
+)
+collab_conf_b = mk_release(
+    "musicbrainz", "Verify Collab Conflict", "Single", "2024-06-04", collab_b,
+    mbid="11111111-2222-4333-8444-999999999992",
+)
+collab_conf_c = mk_release(
+    "deezer", "Verify Collab Conflict", "Single", "2024-06-04", collab_c,
+    deezer_album_id=880012,
+)
+rows, resp = call_list_releases(q="Verify Collab Conflict")
+check(
+    "collab API refuses soft merge when a source conflicts",
+    len(rows) == 3
+    and all(not r.get("collab_members") for r in rows)
+    and resp.headers["X-Total-Count"] == "3",
+    repr(rows),
+)
+
+# Filtering to one artist returns that artist's own row, ungrouped.
+rows, resp = call_list_releases(q="Verify Collab Moon", artist_id=collab_a)
+check(
+    "collab artist filter returns only that artist's row ungrouped",
+    len(rows) == 1
+    and rows[0]["id"] == collab_a_mb
+    and "collab_members" not in rows[0]
+    and resp.headers["X-Total-Count"] == "1",
+    repr(rows),
+)
+
+# Group-aware pagination: three combined groups paged two + one with cursors.
+for label, rdate, mbid in (
+    ("A", "2024-04-01", "21111111-2222-4333-8444-555555555551"),
+    ("B", "2024-04-02", "21111111-2222-4333-8444-555555555552"),
+    ("C", "2024-04-03", "21111111-2222-4333-8444-555555555553"),
+):
+    mk_release(
+        "musicbrainz", f"Verify Collab Page {label}", "Single", rdate,
+        collab_a, mbid=mbid,
+    )
+    mk_release(
+        "musicbrainz", f"Verify Collab Page {label}", "Single", rdate,
+        collab_b, mbid=mbid,
+    )
+page1, resp1 = call_list_releases(q="Verify Collab Page", limit=2)
+cursor1 = resp1.headers["X-Next-Cursor"]
+page2, resp2 = call_list_releases(
+    q="Verify Collab Page", limit=2, cursor=cursor1
+)
+page1_titles = [r["title"] for r in page1]
+page2_titles = [r["title"] for r in page2]
+page_ids = {r["id"] for r in page1} | {r["id"] for r in page2}
+check(
+    "collab API paginates grouped cards without duplicates",
+    resp1.headers["X-Total-Count"] == "3"
+    and resp2.headers["X-Total-Count"] == "3"
+    and len(page1) == 2
+    and len(page2) == 1
+    and bool(cursor1)
+    and resp2.headers["X-Next-Cursor"] == ""
+    and page2_titles == ["Verify Collab Page A"]
+    and len(page_ids) == 3
+    and all(len(r.get("collab_members") or []) == 2 for r in page1 + page2),
+    repr((page1_titles, page2_titles, resp1.headers, resp2.headers)),
+)
+# Legacy untagged date cursor still accepted by the grouped path.
+legacy_cursor = "|".join([
+    page1[1].get("release_date") or "",
+    page1[1].get("first_seen_at") or "",
+    str(page1[1]["id"]),
+])
+legacy_page, _ = call_list_releases(
+    q="Verify Collab Page", limit=2, cursor=legacy_cursor
+)
+check(
+    "collab API accepts legacy untagged date cursor",
+    [r["title"] for r in legacy_page] == ["Verify Collab Page A"],
+    repr([r["title"] for r in legacy_page]),
+)
+
+# Recent and artist sorts keep grouped pagination + total counts consistent.
+for sort_mode in ("recent", "artist"):
+    seen_titles = []
+    next_page_cursor = ""
+    page_count = 0
+    totals_ok = True
+    while True:
+        page, page_resp = call_list_releases(
+            q="Verify Collab Page", sort=sort_mode, limit=2,
+            cursor=next_page_cursor,
+        )
+        totals_ok = totals_ok and page_resp.headers["X-Total-Count"] == "3"
+        seen_titles.extend(r["title"] for r in page)
+        page_count += 1
+        next_page_cursor = page_resp.headers["X-Next-Cursor"]
+        if not next_page_cursor or page_count > 5:
+            break
+    check(
+        f"collab API {sort_mode} sort paginates grouped cards",
+        totals_ok
+        and sorted(seen_titles)
+        == ["Verify Collab Page A", "Verify Collab Page B", "Verify Collab Page C"]
+        and len(seen_titles) == 3,
+        repr((seen_titles, totals_ok, page_count)),
+    )
+
+# Hidden-only view stays flat: one row per hidden copy, no folding metadata.
+collab_hid_title = "Verify Collab Hidden"
+collab_hid_mb = "31111111-2222-4333-8444-555555555551"
+collab_hid_a = mk_release(
+    "musicbrainz", collab_hid_title, "Single", "2024-07-01", collab_a,
+    mbid=collab_hid_mb,
+)
+collab_hid_b = mk_release(
+    "musicbrainz", collab_hid_title, "Single", "2024-07-01", collab_b,
+    mbid=collab_hid_mb,
+)
+db.set_release_visible(collab_hid_a, False)
+rows, resp = call_list_releases(q=collab_hid_title, hidden_only=True)
+check(
+    "collab hidden view stays flat without folding",
+    len(rows) == 1
+    and rows[0]["id"] == collab_hid_a
+    and "collab_members" not in rows[0]
+    and resp.headers["X-Total-Count"] == "1",
+    repr(rows),
+)
+rows, resp = call_list_releases(q=collab_hid_title)
+check(
+    "collab visible partner no longer folds after its copy is hidden",
+    len(rows) == 1
+    and rows[0]["id"] == collab_hid_b
+    and "collab_members" not in rows[0],
+    repr(rows),
+)
 
 # =====================================================================
 print()

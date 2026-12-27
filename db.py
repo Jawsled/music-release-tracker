@@ -1591,6 +1591,314 @@ def get_releases(
     return results
 
 
+# Visual-only cross-artist collaboration grouping. This never changes release
+# rows, visibility or dedup state: it only folds copies that already survive
+# the per-artist dedup pass into one feed card when they represent the same
+# release under two or more tracked artists.
+_COLLAB_TITLE_SUFFIX_RE = re.compile(r"\s*-\s*(?:single|ep)\s*$", re.IGNORECASE)
+_COLLAB_MEMBER_FIELDS = (
+    "id", "artist_id", "artist_name", "source", "mbid", "title",
+    "release_type", "release_date", "notified", "is_visible", "mb_url",
+    "artwork_url", "credits", "itunes_collection_id", "soundcloud_track_id",
+    "soundcloud_playlist_id", "bandcamp_item_id", "bandcamp_item_type",
+    "deezer_album_id", "track_count", "artist_bandcamp_url",
+    "artist_soundcloud_permalink",
+)
+
+
+def _collab_title_key(title: str) -> str:
+    text = re.sub(r"\s+", " ", (title or "").strip()).lower()
+    return _COLLAB_TITLE_SUFFIX_RE.sub("", text).strip()
+
+
+def _collab_strong_key(row: dict) -> str:
+    """Canonical source-qualified ID shared by copies of one release."""
+    source = (row.get("source") or "").strip().lower()
+    mbid = str(row.get("mbid") or "").strip()
+    if source == "musicbrainz":
+        return f"musicbrainz:{mbid.lower()}" if mbid else ""
+    if source == "itunes":
+        ident = row.get("itunes_collection_id") or mbid
+        return f"itunes:{ident}" if ident else ""
+    if source == "deezer":
+        ident = row.get("deezer_album_id") or mbid
+        return f"deezer:{ident}" if ident else ""
+    if source == "soundcloud":
+        playlist = row.get("soundcloud_playlist_id")
+        track = row.get("soundcloud_track_id")
+        if playlist:
+            return f"soundcloud:playlist:{playlist}"
+        if track:
+            return f"soundcloud:track:{track}"
+        return f"soundcloud:{mbid}" if mbid else ""
+    if source == "bandcamp":
+        ident = row.get("bandcamp_item_id") or mbid
+        kind = (row.get("bandcamp_item_type") or "").strip().lower()
+        return f"bandcamp:{kind}:{ident}" if ident else ""
+    return ""
+
+
+def _collab_member_summary(row: dict, suppressed: bool = False) -> dict:
+    summary = {field: row.get(field) for field in _COLLAB_MEMBER_FIELDS}
+    summary["collab_suppressed"] = suppressed
+    return summary
+
+
+def _collab_credit_refs(raw) -> list[tuple[str, str]]:
+    """Parse a stored credits JSON value into ordered (name, mbid) pairs."""
+    if not raw:
+        return []
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+    if not isinstance(data, list):
+        return []
+    refs: list[tuple[str, str]] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip().lower()
+        mbid = str(entry.get("mbid") or "").strip().lower()
+        if name or mbid:
+            refs.append((name, mbid))
+    return refs
+
+
+def _collab_artist_order(members: list[dict]) -> list:
+    """Return unique artist IDs ordered like the source release credits.
+
+    MusicBrainz credits keep the source credit order of the other artists on
+    each row, so rows for three or more co-artists provide pairwise ordering
+    constraints that a topological sort resolves. With only two artists (or
+    missing credits) there are no pairwise constraints, so fall back to the
+    earliest-stored copy first; that matches the usual source order and stays
+    stable across feed sort modes.
+    """
+    artists: dict = {}
+    for row in members:
+        aid = row.get("artist_id")
+        if aid is None:
+            continue
+        info = artists.setdefault(aid, {
+            "names": set(),
+            "mbids": set(),
+            "first_seen": "",
+            "min_id": row.get("id") or 0,
+        })
+        name = (row.get("artist_name") or "").strip().lower()
+        if name:
+            info["names"].add(name)
+        mbid = (row.get("artist_mbid") or "").strip().lower()
+        if mbid:
+            info["mbids"].add(mbid)
+        seen = row.get("first_seen_at") or ""
+        if seen and (not info["first_seen"] or seen < info["first_seen"]):
+            info["first_seen"] = seen
+        row_id = row.get("id") or 0
+        if row_id and (not info["min_id"] or row_id < info["min_id"]):
+            info["min_id"] = row_id
+
+    if len(artists) < 2:
+        return list(artists)
+
+    name_to_aid: dict[str, object] = {}
+    mbid_to_aid: dict[str, object] = {}
+    for aid, info in artists.items():
+        for name in info["names"]:
+            name_to_aid.setdefault(name, aid)
+        for mbid in info["mbids"]:
+            mbid_to_aid.setdefault(mbid, aid)
+
+    # Directed edges a -> b mean a is credited before b in the source.
+    edges: dict = {aid: set() for aid in artists}
+    for row in members:
+        own = row.get("artist_id")
+        ordered: list = []
+        for name, mbid in _collab_credit_refs(row.get("credits")):
+            aid = mbid_to_aid.get(mbid) if mbid else None
+            if aid is None and name:
+                aid = name_to_aid.get(name)
+            if aid is None or aid == own or aid in ordered:
+                continue
+            ordered.append(aid)
+        for left, right in zip(ordered, ordered[1:]):
+            edges[left].add(right)
+
+    indegree = {aid: 0 for aid in artists}
+    for outs in edges.values():
+        for other in outs:
+            if other in indegree:
+                indegree[other] += 1
+
+    def sort_key(aid):
+        info = artists[aid]
+        seen = info["first_seen"]
+        return (1, "", info["min_id"], aid) if not seen else (
+            0, seen, info["min_id"], aid
+        )
+
+    remaining = set(artists)
+    order: list = []
+    while remaining:
+        available = [aid for aid in remaining if indegree[aid] == 0]
+        # Cycles shouldn't occur with consistent credit rows, but if one does
+        # keep every artist and break it at the most stable fallback node.
+        aid = min(available or remaining, key=sort_key)
+        order.append(aid)
+        remaining.remove(aid)
+        for other in edges[aid]:
+            if other in remaining:
+                indegree[other] = max(0, indegree[other] - 1)
+    return order
+
+
+def group_collaboration_releases(rows: list[dict]) -> list[dict]:
+    """Fold cross-artist collaboration copies into one visual feed card.
+
+    ``rows`` must already be in the requested feed sort order. Copies are
+    linked by a source-qualified canonical ID (same MusicBrainz release group,
+    iTunes collection, Deezer album, SoundCloud playlist/track, Bandcamp item)
+    or, for cross-source copies without a shared ID, by identical normalized
+    title + release date + release type when the sources do not conflict.
+    Groups containing only one artist are left untouched.
+
+    Within a folded group the configured source priority picks the displayed
+    source: copies from the highest-priority source(s) supply the card's
+    metadata/source links, while lower-priority copies stay in
+    ``collab_members`` marked ``collab_suppressed`` so artist names, unseen
+    state and hide/seen actions still cover every row. Members are ordered to
+    follow the source release's artist-credit order where recoverable. The
+    representative is the first non-suppressed member in feed order. The
+    database state is never modified; every row remains stored and visible
+    exactly as before.
+    """
+    if not rows:
+        return []
+
+    parent = {row["id"]: row["id"] for row in rows}
+
+    def find(ident: int) -> int:
+        root = ident
+        while parent[root] != root:
+            root = parent[root]
+        while parent[ident] != ident:
+            nxt = parent[ident]
+            parent[ident] = root
+            ident = nxt
+        return root
+
+    def union(a: int, b: int) -> None:
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parent[root_b] = root_a
+
+    strong_first: dict[str, int] = {}
+    for row in rows:
+        key = _collab_strong_key(row)
+        if not key:
+            continue
+        if key in strong_first:
+            union(strong_first[key], row["id"])
+        else:
+            strong_first[key] = row["id"]
+
+    # Cross-source fallback (e.g. a MusicBrainz copy under one artist and a
+    # Deezer copy under the co-artist). This also folds extra-platform copies
+    # into an existing strong-key group so a release displays as one card;
+    # source priority later decides which copy represents it. Requiring the
+    # exact normalized title, release date and type keeps same-named separate
+    # singles apart; refusing to merge when two groups share a source also
+    # keeps distinct releases from the same platform apart.
+    buckets: dict[tuple[str, str, str], list[dict]] = {}
+    for row in rows:
+        title_key = _collab_title_key(row.get("title") or "")
+        release_date = (row.get("release_date") or "").strip()
+        release_type = (row.get("release_type") or "").strip().lower()
+        source = (row.get("source") or "").strip().lower()
+        if not title_key or not release_date or not release_type or not source:
+            continue
+        buckets.setdefault((title_key, release_date, release_type), []).append(row)
+
+    for bucket in buckets.values():
+        roots: dict[int, set[str]] = {}
+        for row in bucket:
+            root = find(row["id"])
+            roots.setdefault(root, set()).add(
+                (row.get("source") or "").strip().lower()
+            )
+        if len(roots) < 2:
+            continue
+        seen_sources: set[str] = set()
+        conflict = False
+        for sources in roots.values():
+            if seen_sources & sources:
+                conflict = True
+                break
+            seen_sources |= sources
+        if conflict:
+            continue
+        root_list = list(roots)
+        for other in root_list[1:]:
+            union(root_list[0], other)
+
+    groups: dict[int, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(find(row["id"]), []).append(row)
+
+    # Plan each folded group: pick its display representative from the
+    # highest-priority source(s) present, in existing feed order.
+    display_plan: dict[int, tuple[int, list[dict], set[int]]] = {}
+    for root, members in groups.items():
+        if len({member.get("artist_id") for member in members}) < 2:
+            continue
+        best_rank = min(
+            source_priority(member.get("source") or "") for member in members
+        )
+        primary_ids = {
+            member["id"] for member in members
+            if source_priority(member.get("source") or "") == best_rank
+        }
+        representative = next(
+            member for member in members if member["id"] in primary_ids
+        )
+        suppressed_ids = {
+            member["id"] for member in members if member["id"] not in primary_ids
+        }
+        display_plan[root] = (representative["id"], members, suppressed_ids)
+
+    output: list[dict] = []
+    for row in rows:
+        root = find(row["id"])
+        plan = display_plan.get(root)
+        if plan is None:
+            # Single-artist group (or no group): keep every row as-is.
+            output.append(row)
+            continue
+        representative_id, members, suppressed_ids = plan
+        if row["id"] != representative_id:
+            continue
+        artist_rank = {
+            aid: idx for idx, aid in enumerate(_collab_artist_order(members))
+        }
+        member_rows = [
+            (artist_rank.get(member.get("artist_id"), len(artist_rank)), idx,
+             _collab_member_summary(
+                 member, suppressed=member["id"] in suppressed_ids
+             ))
+            for idx, member in enumerate(members)
+        ]
+        member_rows.sort(key=lambda item: (item[0], item[1]))
+        representative = dict(row)
+        representative["collab_members"] = [
+            summary for _, _, summary in member_rows
+        ]
+        output.append(representative)
+    return output
+
+
 def get_visible_release_ids(
     release_ids: list[int],
     unseen_only: bool = False,

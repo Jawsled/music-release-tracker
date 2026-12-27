@@ -2638,6 +2638,66 @@ def _encode_cursor(row: dict, sort: str = "date") -> str:
     return _CURSOR_SEP.join(quote(part, safe="") for part in parts)
 
 
+def _normalize_group_cursor(
+    cursor: list[str] | None, sort: str, today: str
+) -> list[str] | None:
+    """Normalize a decoded cursor for in-memory grouped-feed pagination."""
+    if not cursor:
+        return None
+    if sort == "recent":
+        return cursor if (
+            len(cursor) == 3 and cursor[0] == "recent"
+        ) else None
+    if sort == "artist":
+        return cursor if (
+            len(cursor) == 4 and cursor[0] == "artist"
+        ) else None
+    if len(cursor) == 5 and cursor[0] == "date":
+        return cursor
+    if len(cursor) == 3 and cursor[0] not in ("date", "recent", "artist"):
+        date_value, time_value, raw_id = cursor
+        phase = "1" if date_value <= today else "0"
+        return ["date", phase, date_value, time_value, raw_id]
+    return None
+
+
+def _release_row_after_cursor(
+    row: dict, cursor: list[str], sort: str, today: str
+) -> bool:
+    """Match SQL keyset ordering for a row in the requested feed sort."""
+    row_id = int(row["id"])
+    if sort == "recent":
+        c_time, c_id = cursor[1], int(cursor[2])
+        row_time = row.get("first_seen_at") or ""
+        if row_time != c_time:
+            return row_time < c_time
+        return row_id < c_id
+    if sort == "artist":
+        c_name, c_date, c_id = cursor[1], cursor[2], int(cursor[3])
+        row_name = row.get("artist_sort_key")
+        if row_name is None:
+            row_name = (row.get("artist_name") or "").lower()
+        row_date = row.get("release_date") or ""
+        if row_name != c_name:
+            return row_name > c_name
+        if row_date != c_date:
+            return row_date < c_date
+        return row_id < c_id
+    c_phase, c_date, c_time, c_id = (
+        cursor[1], cursor[2], cursor[3], int(cursor[4])
+    )
+    row_date = row.get("release_date") or ""
+    row_phase = "0" if row_date > today else "1"
+    row_time = row.get("first_seen_at") or ""
+    if row_phase != c_phase:
+        return row_phase > c_phase
+    if row_date != c_date:
+        return row_date < c_date
+    if row_time != c_time:
+        return row_time < c_time
+    return row_id < c_id
+
+
 @app.get("/api/releases")
 async def list_releases(
     response: Response,
@@ -2671,16 +2731,42 @@ async def list_releases(
         unseen_bucket=unseen_bucket,
         favorites_only=favorites,
     )
-    releases = db.get_releases(
-        **filters, sort=sort, limit=limit, cursor=_decode_cursor(cursor)
-    )
+    raw_cursor = _decode_cursor(cursor)
+    if filters["include_hidden"] or filters["hidden_only"]:
+        # Hidden/raw views keep every row distinct so reasons and restore
+        # actions remain per-release; collaboration folding is feed-only.
+        releases = db.get_releases(
+            **filters, sort=sort, limit=limit, cursor=raw_cursor
+        )
+        total = db.count_releases(**filters)
+        next_cursor = (
+            _encode_cursor(releases[-1], sort)
+            if len(releases) == limit and releases else ""
+        )
+    else:
+        # Fold cross-artist copies of the same collaboration release into one
+        # visual card. Regroup the full filtered set on each request so copies
+        # split across page boundaries still combine, then paginate the
+        # resulting cards with the same keyset cursor contract.
+        all_rows = db.get_releases(**filters, sort=sort)
+        grouped = db.group_collaboration_releases(all_rows)
+        total = len(grouped)
+        today = date.today().isoformat()
+        group_cursor = _normalize_group_cursor(raw_cursor, sort, today)
+        if group_cursor:
+            grouped = [
+                row for row in grouped
+                if _release_row_after_cursor(row, group_cursor, sort, today)
+            ]
+        releases = grouped[:limit]
+        next_cursor = (
+            _encode_cursor(releases[-1], sort)
+            if len(grouped) > limit and releases else ""
+        )
     # X-Total-Count lets the UI show "N of M"; X-Next-Cursor (empty on the
     # last page) tells it whether to keep paging.
-    response.headers["X-Total-Count"] = str(db.count_releases(**filters))
-    if len(releases) == limit:
-        response.headers["X-Next-Cursor"] = _encode_cursor(releases[-1], sort)
-    else:
-        response.headers["X-Next-Cursor"] = ""
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Next-Cursor"] = next_cursor
     for release in releases:
         release.pop("artist_sort_key", None)
     return releases

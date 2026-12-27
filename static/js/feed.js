@@ -1655,14 +1655,80 @@ function hiddenReasonNote(r) {
   return `<div class="release-hidden-note">${label}</div>`;
 }
 
+function _collabMembers(r) {
+  return Array.isArray(r.collab_members) && r.collab_members.length > 1
+    ? r.collab_members
+    : null;
+}
+
+// Copies from lower-priority sources stay in the group for artist labels,
+// unseen state and card actions, but don't supply source links, cover or
+// credits — the winning source copy represents the card.
+function _collabPrimaryMembers(r) {
+  const members = _collabMembers(r);
+  if (!members) return null;
+  const primary = members.filter(m => !m.collab_suppressed);
+  return primary.length ? primary : members;
+}
+
+// URL for a release's primary "View on <source>" link.
+function releaseViewUrl(r) {
+  const source = r.source || "musicbrainz";
+  if (source === "soundcloud") {
+    // SoundCloud: the stored permalink/set URL. Singles keep only their
+    // numeric track id in mbid (it is the uniqueness key), and
+    // soundcloud.com/{artist}/{numeric_id} does not resolve — so without a
+    // stored URL the honest fallback is a search for the release.
+    if (r.mb_url) return r.mb_url;
+    return `https://soundcloud.com/search?q=${encodeURIComponent(`${r.artist_name} ${r.title}`)}`;
+  }
+  if (source === "itunes" && r.itunes_collection_id) {
+    return `https://music.apple.com/us/album/${esc(r.title.toLowerCase().replace(/[^a-z0-9]/g, ''))}/${r.itunes_collection_id}`;
+  }
+  if (source === "itunes" && r.mb_url) return r.mb_url;
+  if (source === "bandcamp") {
+    return r.mb_url || (r.artist_bandcamp_url ? `https://${r.artist_bandcamp_url}` : `https://bandcamp.com/search?q=${encodeURIComponent(`${r.artist_name} ${r.title}`)}`);
+  }
+  if (source === "deezer") {
+    return r.mb_url || (r.deezer_album_id
+      ? `https://www.deezer.com/album/${encodeURIComponent(r.deezer_album_id)}`
+      : `https://www.deezer.com/search/album/${encodeURIComponent(r.title)}`);
+  }
+  return r.mb_url || `https://musicbrainz.org/release-group/${r.mbid}`;
+}
+
+// Cover URL for one release row (null => initials fallback).
+function releaseCoverUrl(r) {
+  const source = r.source || "musicbrainz";
+  if (["soundcloud", "itunes", "bandcamp", "deezer"].includes(source) && r.artwork_url) {
+    return r.artwork_url;
+  }
+  if (source === "musicbrainz" && r.mbid) {
+    return `/api/covers/${encodeURIComponent(r.mbid)}`;
+  }
+  return null;
+}
+
 function renderReleaseCard(r) {
+  const members = _collabMembers(r);
+  const primaryMembers = _collabPrimaryMembers(r);
   // Albums/EPs always offer a tracklist. A Single only does when its source
   // reports 2+ tracks: iTunes files collections of up to four songs as
   // Singles, and those need the same expander as an EP. Unknown counts stay
   // static so ordinary one-track Singles do not grow a useless button.
-  const trackCount = Number(r.track_count) || 0;
-  const hasTracklist = r.release_type !== "Single" || trackCount > 1;
+  const hasTracklist = primaryMembers
+    ? primaryMembers.some(m => m.release_type !== "Single" || (Number(m.track_count) || 0) > 1)
+    : (r.release_type !== "Single" || (Number(r.track_count) || 0) > 1);
   const expandable = hasTracklist;
+  const isUnseen = members
+    ? members.some(m => m.notified === 0)
+    : r.notified === 0;
+  const groupIds = members
+    ? [...new Set(members.map(m => Number(m.id)).filter(Number.isFinite))]
+    : [r.id];
+  const groupIdsAttr = members
+    ? ` data-group-ids="${esc(groupIds.join(","))}"`
+    : "";
   // The card is a plain container, not a button: it contains real buttons
   // and links, so making it role="button" would nest interactive elements.
   // Expansion is exposed via the Tracklist/Stream buttons (aria-expanded);
@@ -1670,72 +1736,80 @@ function renderReleaseCard(r) {
   const openTag = `<div class="release-card${expandable ? " expandable" : " static"}">`;
   // Clicking the artist applies the feed's artist filter (instead of leaving
   // the app for MusicBrainz); the filter is encoded in the URL so Back works.
-  const artistLink = r.artist_id
-    ? `<button type="button" class="release-artist-filter"${dataAttrs({ action: "select-artist", id: r.artist_id, name: r.artist_name })} title="Show only releases by ${esc(r.artist_name)}">${esc(r.artist_name)}</button>`
-    : esc(r.artist_name);
-
-  // Determine source icon and view URL
-  const source = r.source || "musicbrainz";
-  let sourceBadge = sourceIcon(source, 32);
-
-  // Build the correct "View" URL based on source
-  let viewUrl;
-  if (source === "soundcloud") {
-    // SoundCloud: the stored permalink/set URL. Singles keep only their
-    // numeric track id in mbid (it is the uniqueness key), and
-    // soundcloud.com/{artist}/{numeric_id} does not resolve — so without a
-    // stored URL the honest fallback is a search for the release.
-    if (r.mb_url) {
-      viewUrl = r.mb_url;
-    } else {
-      viewUrl = `https://soundcloud.com/search?q=${encodeURIComponent(`${r.artist_name} ${r.title}`)}`;
+  // Combined collaboration cards list every tracked artist as its own filter
+  // button, separated by a compact multiplication sign.
+  let artistHtml;
+  if (members) {
+    const seenArtists = new Set();
+    const artistButtons = [];
+    for (const m of members) {
+      const key = m.artist_id != null ? String(m.artist_id) : `name:${m.artist_name}`;
+      if (seenArtists.has(key)) continue;
+      seenArtists.add(key);
+      if (m.artist_id) {
+        artistButtons.push(`<button type="button" class="release-artist-filter"${dataAttrs({ action: "select-artist", id: m.artist_id, name: m.artist_name })} title="Show only releases by ${esc(m.artist_name)}">${esc(m.artist_name)}</button>`);
+      } else {
+        artistButtons.push(esc(m.artist_name));
+      }
     }
-  } else if (source === "itunes" && r.itunes_collection_id) {
-    // iTunes: link to Apple Music album page
-    viewUrl = `https://music.apple.com/us/album/${esc(r.title.toLowerCase().replace(/[^a-z0-9]/g, ''))}/${r.itunes_collection_id}`;
-  } else if (source === "itunes" && r.mb_url) {
-    viewUrl = r.mb_url;
-  } else if (source === "bandcamp") {
-    // Bandcamp: stored canonical album/track URL, else the artist profile.
-    viewUrl = r.mb_url || (r.artist_bandcamp_url ? `https://${r.artist_bandcamp_url}` : `https://bandcamp.com/search?q=${encodeURIComponent(`${r.artist_name} ${r.title}`)}`);
-  } else if (source === "deezer") {
-    // Deezer: the backend stores the canonical album URL in mb_url and the
-    // numeric album ID in deezer_album_id.
-    viewUrl = r.mb_url || (r.deezer_album_id
-      ? `https://www.deezer.com/album/${encodeURIComponent(r.deezer_album_id)}`
-      : `https://www.deezer.com/search/album/${encodeURIComponent(r.title)}`);
+    artistHtml = `<div class="release-artist release-collab-artists">${artistButtons.join('<span class="release-collab-sep" aria-hidden="true">×</span>')}</div>`;
   } else {
-    // MusicBrainz default
-    viewUrl = r.mb_url || `https://musicbrainz.org/release-group/${r.mbid}`;
+    const artistLink = r.artist_id
+      ? `<button type="button" class="release-artist-filter"${dataAttrs({ action: "select-artist", id: r.artist_id, name: r.artist_name })} title="Show only releases by ${esc(r.artist_name)}">${esc(r.artist_name)}</button>`
+      : esc(r.artist_name);
+    artistHtml = `<div class="release-artist">${artistLink}</div>`;
   }
+
+  // Determine source icon and view link(s). Combined cards only show their
+  // winning-priority source copy/copies; suppressed platform copies are
+  // still grouped (and acted on) without adding extra source icons.
+  const source = r.source || "musicbrainz";
+  const sourceRows = primaryMembers || [r];
+  const sourceLinkHtml = [];
+  const seenSourceLinks = new Set();
+  for (const row of sourceRows) {
+    const rowSource = row.source || "musicbrainz";
+    const rowUrl = releaseViewUrl(row);
+    const seenKey = `${rowSource}|${rowUrl}`;
+    if (seenSourceLinks.has(seenKey)) continue;
+    seenSourceLinks.add(seenKey);
+    sourceLinkHtml.push(`<a class="release-source-link" href="${esc(rowUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(rowSource)}">${sourceIcon(rowSource, 32)}</a>`);
+  }
+  const sourceLinksHtml = `<div class="release-source-links">${sourceLinkHtml.join("")}</div>`;
 
   // Determine cover art URL (null => initials fallback instead of broken icon)
   // MusicBrainz covers go through the local disk-cached proxy: CAA is slow and
   // hundreds of release groups have no art, which the proxy remembers so the
-  // browser never re-requests them.
+  // browser never re-requests them. A combined card prefers real provider
+  // artwork from its winning-priority copies over a guessed MusicBrainz cover.
   let coverUrl = null;
-  if (source === 'soundcloud' && r.artwork_url) {
-    coverUrl = r.artwork_url;
-  } else if (source === 'itunes' && r.artwork_url) {
-    coverUrl = r.artwork_url;
-  } else if (source === 'bandcamp' && r.artwork_url) {
-    coverUrl = r.artwork_url;
-  } else if (source === 'deezer' && r.artwork_url) {
-    coverUrl = r.artwork_url;
-  } else if (source === 'musicbrainz' && r.mbid) {
-    coverUrl = `/api/covers/${encodeURIComponent(r.mbid)}`;
+  let coverRow = r;
+  if (members) {
+    for (const candidate of sourceRows) {
+      const candidateSource = candidate.source || "musicbrainz";
+      if (candidateSource !== "musicbrainz" && candidate.artwork_url) {
+        coverUrl = candidate.artwork_url;
+        coverRow = candidate;
+        break;
+      }
+    }
   }
+  if (!coverUrl) {
+    coverUrl = releaseCoverUrl(r);
+    coverRow = r;
+  }
+  const coverRowSource = coverRow.source || "musicbrainz";
   // The cover doubles as a download button. The dialog sends the release's
   // source + artwork URL (or MBID) to the backend, which resolves a larger
   // variant from that provider's CDN.
   const coverHtml = coverUrl
     ? `<button type="button" class="release-cover-btn" data-action="open-artwork-download" title="Download album art" aria-label="Download album art for ${esc(r.artist_name)} — ${esc(r.title)}"${dataAttrs({
-        source,
-        mbid: r.mbid,
-        "artwork-url": r.artwork_url || "",
+        source: coverRowSource,
+        mbid: coverRow.mbid,
+        "artwork-url": coverRow.artwork_url || "",
         "cover-src": coverUrl,
-        artist: r.artist_name,
-        title: r.title,
+        artist: coverRow.artist_name,
+        title: coverRow.title,
       })}><img class="release-cover" src="${coverUrl}" alt="" width="64" height="64" decoding="async" loading="lazy" data-cover-fallback="${esc(initialsFor(r.artist_name))}"></button>`
     : `<div class="cover-fallback" aria-hidden="true">${esc(initialsFor(r.artist_name))}</div>`;
 
@@ -1748,9 +1822,32 @@ function renderReleaseCard(r) {
     ? `<button class="expand-btn" data-expanded="false"${dataAttrs({ action: "toggle-tracklist" })} aria-expanded="false">Tracklist ▾</button>`
     : "";
 
-  // Credited artists (e.g. featured guests / collabs), excluding the tracked artist
-  const creditNames = parseCredits(r.credits).map(c => esc(c.name)).join(", ");
-  const creditsHtml = creditNames ? `<div class="release-credits">with ${creditNames}</div>` : "";
+  // Credited artists (e.g. featured guests / collabs), excluding the tracked
+  // artist. On combined cards the grouped artist names are already shown in
+  // the artist line, so only extra credited names remain here.
+  let creditsHtml = "";
+  if (members) {
+    const groupArtistNames = new Set(
+      members.map(m => String(m.artist_name || "").trim().toLowerCase()).filter(Boolean)
+    );
+    const seenCredits = new Set();
+    const creditNames = [];
+    for (const m of primaryMembers) {
+      for (const credit of parseCredits(m.credits)) {
+        const name = String((credit && credit.name) || "").trim();
+        const key = name.toLowerCase();
+        if (!name || groupArtistNames.has(key) || seenCredits.has(key)) continue;
+        seenCredits.add(key);
+        creditNames.push(esc(name));
+      }
+    }
+    if (creditNames.length) {
+      creditsHtml = `<div class="release-credits">with ${creditNames.join(", ")}</div>`;
+    }
+  } else {
+    const creditNames = parseCredits(r.credits).map(c => esc(c.name)).join(", ");
+    creditsHtml = creditNames ? `<div class="release-credits">with ${creditNames}</div>` : "";
+  }
   const hiddenNote = hiddenReasonNote(r);
 
   // Date line: human-readable date plus a short relative hint ("in 7 days",
@@ -1771,12 +1868,12 @@ function renderReleaseCard(r) {
     : "";
 
   return `
-    <div class="release-item ${r.notified === 0 ? "unseen" : ""} ${r.is_visible === 0 ? "is-hidden" : ""}" data-id="${esc(r.id)}" data-mbid="${esc(r.mbid)}" data-source="${esc(source)}">
+    <div class="release-item ${isUnseen ? "unseen" : ""} ${r.is_visible === 0 ? "is-hidden" : ""}" data-id="${esc(r.id)}"${groupIdsAttr} data-mbid="${esc(r.mbid)}" data-source="${esc(source)}">
       ${openTag}
         ${coverHtml}
         <div class="release-info">
           <div class="release-title">${esc(r.title)}</div>
-          <div class="release-artist">${artistLink}</div>
+          ${artistHtml}
           ${creditsHtml}
           ${hiddenNote}
           <div class="release-meta">
@@ -1792,10 +1889,8 @@ function renderReleaseCard(r) {
           </div>
         </div>
         <div class="release-actions">
-          <a class="release-source-link" href="${esc(viewUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(source)}">
-            ${sourceBadge}
-          </a>
-          ${r.notified === 0 ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} title="Added since your last check — click to mark seen" aria-label="Mark ${esc(r.title)} as seen">UNSEEN</button>` : ""}
+          ${sourceLinksHtml}
+          ${isUnseen ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} title="Added since your last check — click to mark seen" aria-label="Mark ${esc(r.title)} as seen">UNSEEN</button>` : ""}
         </div>
       </div>
       <div class="tracklist-section"></div>
@@ -2023,23 +2118,40 @@ function renderStreaming(container, streaming) {
 }
 
 // --- Mark Seen ---
+// A combined collaboration card stands for every grouped release row
+// (data-group-ids); acting on the card applies the action to all its copies so
+// the next refresh cannot reveal a leftover duplicate under another artist.
+function _releaseItemIds(item, fallbackId) {
+  if (item && item.dataset.groupIds) {
+    const ids = item.dataset.groupIds.split(",").map(Number).filter(Number.isFinite);
+    if (ids.length) return ids;
+  }
+  const numeric = Number(fallbackId);
+  return Number.isFinite(numeric) ? [numeric] : [];
+}
+
 async function markSeen(id, el) {
-  await apiRaw(`/api/releases/${id}/seen`, { method: "POST", allowError: true });
   const item = el.closest(".release-item");
-  if (item) item.classList.remove("unseen");
-  el.remove();
+  const ids = _releaseItemIds(item, id);
+  await Promise.all(ids.map(rid => apiRaw(`/api/releases/${rid}/seen`, { method: "POST", allowError: true })));
+  if (item) {
+    item.classList.remove("unseen");
+    item.querySelectorAll(".release-badge").forEach(badge => badge.remove());
+  }
+  if (el.isConnected) el.remove();
   updateUnseenBadge();
 }
 
 async function hideRelease(id, el) {
   const item = el.closest(".release-item");
+  const ids = _releaseItemIds(item, id);
   const title = item ? (item.querySelector(".release-title") || {}).textContent || "Release" : "Release";
-  await apiRaw(`/api/releases/${id}/hide`, { method: "POST", allowError: true });
+  await Promise.all(ids.map(rid => apiRaw(`/api/releases/${rid}/hide`, { method: "POST", allowError: true })));
   if (item) {
     const placeholder = document.createComment(`hidden-release-${id}`);
     item.replaceWith(placeholder);
     showToast(`Hidden “${title.trim().slice(0, 60)}”`, "Undo", async () => {
-      await apiRaw(`/api/releases/${id}/unhide`, { method: "POST", allowError: true });
+      await Promise.all(ids.map(rid => apiRaw(`/api/releases/${rid}/unhide`, { method: "POST", allowError: true })));
       placeholder.replaceWith(item);
       item.style.opacity = "0";
       requestAnimationFrame(() => { item.style.transition = "opacity 0.3s"; item.style.opacity = "1"; });
