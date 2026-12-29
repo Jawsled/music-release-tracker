@@ -15,7 +15,8 @@ from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -329,7 +330,25 @@ async def _periodic_artist_backup():
             _add_log("INFO", f"Artist list snapshot saved to {path}")
 
 
+# Compress static assets, HTML and JSON responses. SSE endpoints must stay
+# unencoded: Starlette's GZip middleware compresses streaming chunks without
+# flushing, which would buffer and delay live check/assistant updates.
+class _SelectiveGZipMiddleware:
+    _BYPASS_PATHS = {"/api/check", "/api/assistant/chat"}
+
+    def __init__(self, app, minimum_size: int = 500):
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") not in self._BYPASS_PATHS:
+            await self.gzip_app(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=500)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # Workaround for Jinja2 3.1.x cache bug: use a simple dict cache instead of the broken LRU cache
@@ -2814,6 +2833,7 @@ async def list_releases(
         # Hidden duplicates of MB entries (chains included) are not
         # candidates either; flag them locally, no MusicBrainz call.
         db.annotate_musicbrainz_duplicates(releases)
+        db.annotate_duplicate_covers(releases)
         total = db.count_releases(**filters)
         next_cursor = (
             _encode_cursor(releases[-1], sort)
@@ -2834,13 +2854,24 @@ async def list_releases(
             ]
         else:
             remaining = grouped
-        # Copy the page rows before annotating/stripping fields: the cache
-        # shares row dicts across requests.
-        releases = [dict(row) for row in remaining[:limit]]
+        # Copy the page rows (and folded collaboration members) before
+        # annotating/stripping fields: the cache shares row dicts across
+        # requests.
+        releases = []
+        for row in remaining[:limit]:
+            copied = dict(row)
+            members = copied.get("collab_members")
+            if isinstance(members, list):
+                copied["collab_members"] = [
+                    dict(member) if isinstance(member, dict) else member
+                    for member in members
+                ]
+            releases.append(copied)
         # Local candidacy check: suppress the Submit button when the DB
         # already holds a MusicBrainz duplicate (hidden or role-reversed).
         # One batched local query — MusicBrainz is never contacted here.
         db.annotate_musicbrainz_duplicates(releases)
+        db.annotate_duplicate_covers(releases)
         next_cursor = (
             _encode_cursor(releases[-1], sort)
             if len(remaining) > limit and releases else ""
@@ -3105,9 +3136,11 @@ async def get_release_cover(mbid: str):
     """
     result = await covers.get_cover(mbid)
     if result is None:
+        # The server already caches "no cover" on disk; keep browsers from
+        # pinning a 404 so newly uploaded artwork appears on the next load.
         return Response(
             status_code=404,
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "no-store"},
         )
     data, content_type = result
     return Response(
@@ -3723,6 +3756,56 @@ async def cover_art_added(release_id: int, release_mbid: str = ""):
 
     return await cache.cached(
         f"cover-art:{mbid}", cache.TTL_COVER_ART, _fetch_cover_art
+    )
+
+
+@app.get("/api/releases/{release_id}/musicbrainz/add-cover-art")
+async def add_musicbrainz_cover_art(release_id: int):
+    """Open MusicBrainz's add-cover-art form for an existing MB release.
+
+    Feed rows for MusicBrainz releases store the release-group MBID, while the
+    Cover Art Archive upload form needs a release MBID. Resolve one (cached),
+    then redirect with the duplicate's artwork pre-seeded so the user can add
+    the cover the release group is missing.
+    """
+    row = db.get_release_with_artist(release_id)
+    if not row or (row.get("source") or "musicbrainz").strip().lower() != "musicbrainz":
+        raise HTTPException(status_code=404, detail="MusicBrainz release not found")
+    rg_mbid = str(row.get("mbid") or "").strip()
+    if not mb_submission.valid_uuid(rg_mbid):
+        raise HTTPException(status_code=404, detail="MusicBrainz release group not found")
+
+    async def _fetch_release_mbid():
+        mbid = await musicbrainz.get_release_mbid_for_release_group(rg_mbid)
+        return {"release_mbid": mbid} if mbid else None
+
+    try:
+        resolved = await cache.cached(
+            f"mb-release-mbid:{rg_mbid}", cache.TTL_MB_LINKS, _fetch_release_mbid
+        )
+    except Exception as exc:
+        logger.warning(f"MusicBrainz release lookup failed for {rg_mbid}: {exc}")
+        resolved = None
+    release_mbid = str((resolved or {}).get("release_mbid") or "").strip()
+
+    # The user may upload art in the new tab; clear the cached "no cover"
+    # marker so a later feed load re-checks the Cover Art Archive.
+    covers.clear_miss(rg_mbid)
+
+    if not mb_submission.valid_uuid(release_mbid):
+        # Could not resolve a release: open the release-group page so the user
+        # can pick an edition and add the cover there.
+        return RedirectResponse(
+            f"https://musicbrainz.org/release-group/{quote(rg_mbid, safe='')}",
+            status_code=302,
+        )
+
+    duplicate = db.find_duplicate_cover(row)
+    artwork_url = str((duplicate or {}).get("artwork_url") or "")
+    origin_url = mb_submission.release_view_url(duplicate) if duplicate else ""
+    return RedirectResponse(
+        mb_submission.cover_art_add_url(release_mbid, artwork_url, origin_url),
+        status_code=302,
     )
 
 

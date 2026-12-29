@@ -96,6 +96,21 @@ async def _fetch(mbid: str) -> tuple[str, bytes | None, str | None]:
     return "error", None, None
 
 
+def clear_miss(mbid: str) -> None:
+    """Forget a cached "no cover" result so the next request re-checks CAA.
+
+    Used when the user follows a card's add-cover-art suggestion: after they
+    upload the artwork, a later feed load should fetch the new cover instead of
+    being stuck on the old miss marker.
+    """
+    if not mbid or not _MBID_RE.match(mbid):
+        return
+    try:
+        (CACHE_DIR / f"{mbid.lower()}.miss").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 async def get_cover(mbid: str) -> tuple[bytes, str] | None:
     """Return (image_bytes, content_type) for a release-group cover, or None.
 

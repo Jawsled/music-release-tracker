@@ -67,7 +67,8 @@ nav { display: flex; gap: 0.5rem; }
 .badge.hidden { display: none; }
 main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .tab-content { display: none; }
-.tab-content.active { display: block; }
+.tab-content.active { display: block; animation: tab-in 0.2s ease-out; }
+@keyframes tab-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 
 /* Import/export bar */
 .import-export-bar { display: flex; gap: 0.5rem; margin-top: 0.75rem; margin-bottom: 1rem; align-items: center; }
@@ -110,8 +111,9 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .filter-btn { background: var(--surface-raised); border: 1px solid var(--border-strong); color: var(--text); padding: 0.5rem 0.75rem; border-radius: 6px; font-size: 0.85rem; cursor: pointer; display: flex; align-items: center; gap: 0.4rem; transition: border-color 0.2s, background 0.2s; white-space: nowrap; flex-shrink: 0; }
 .filter-btn:hover { border-color: var(--text-faint); }
 .filter-btn::after { content: "▾"; font-size: 0.7rem; color: var(--text-dim); margin-left: 0.2rem; }
-.dropdown-menu { position: absolute; top: calc(100% + 6px); left: 0; width: 280px; background: var(--surface-raised); border: 1px solid var(--border-emphasis); border-radius: 8px; padding: 0.5rem; z-index: 200; box-shadow: 0 8px 30px rgba(0,0,0,0.5); }
+.dropdown-menu { position: absolute; top: calc(100% + 6px); left: 0; width: 280px; background: var(--surface-raised); border: 1px solid var(--border-emphasis); border-radius: 8px; padding: 0.5rem; z-index: 200; box-shadow: 0 8px 30px rgba(0,0,0,0.5); animation: dropdown-in 0.14s ease-out; }
 .dropdown-menu.hidden { display: none; }
+@keyframes dropdown-in { from { opacity: 0; transform: translateY(-4px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
 .dropdown-search { width: 100%; background: var(--bg); border: 1px solid var(--border-strong); color: var(--text); padding: 0.4rem 0.6rem; border-radius: 5px; font-size: 0.82rem; margin-bottom: 0.35rem; }
 .dropdown-search:focus { outline: none; border-color: var(--accent); }
 .dropdown-search::placeholder { color: var(--text-faint); }
@@ -268,9 +270,13 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 
 /* Release list (cards) */
 .release-list { display: flex; flex-direction: column; gap: 0.75rem; }
-.release-item { background: linear-gradient(135deg, var(--surface) 0%, var(--surface-raised) 100%); border-radius: 12px; overflow: hidden; transition: transform 0.2s ease, box-shadow 0.2s ease; }
+.release-item { position: relative; background: linear-gradient(135deg, var(--surface) 0%, var(--surface-raised) 100%); border-radius: 12px; overflow: hidden; transition: transform 0.2s ease, box-shadow 0.2s ease; }
 .release-item:hover { transform: translateY(-2px); box-shadow: 0 8px 25px rgba(0,0,0,0.4); }
-.release-item.unseen { border-left: 3px solid var(--accent); }
+.release-list > .release-item:not(.release-skeleton) { animation: release-in 0.22s ease-out; }
+@keyframes release-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+/* Drawn as an overlay so the unseen marker doesn't shift card content or
+   clobber the hover lift shadow. */
+.release-item.unseen::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent); z-index: 2; }
 .release-item.is-hidden { opacity: 0.65; }
 /* Keep the current cards fully opaque while a filter change refreshes in
    place. Dimming the whole list for a fast local request read as a dark flash. */
@@ -305,7 +311,11 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 
 /* Release card. Not focusable/interactive itself: expansion lives on the
    Tracklist/Stream buttons. Pointer clicks on empty space still expand. */
-.release-card { display: flex; gap: 1rem; padding: 0.75rem 1rem 0.75rem 0.75rem; align-items: center; user-select: none; }
+/* The vertical padding is intentionally smaller than the horizontal padding:
+   the info column is taller than the 64px cover (title + artist + meta/action
+   row), so centering the cover adds roughly 6px above and below it. With
+   10px block padding the cover lands ~16px from every card edge. */
+.release-card { display: flex; gap: 1rem; padding: 0.625rem 1rem; align-items: center; user-select: none; }
 .release-card.expandable { cursor: pointer; }
 .release-card.static { cursor: default; }
 .release-cover { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: var(--border); box-shadow: 0 2px 8px rgba(0,0,0,0.3); }
@@ -314,17 +324,49 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 
 /* Cover art doubles as a download button */
 .release-cover-btn { position: relative; display: inline-flex; flex-shrink: 0; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: pointer; font: inherit; }
-.release-cover-btn .release-cover { transition: filter 0.15s; }
-.release-cover-btn:hover .release-cover,
-.release-cover-btn:focus-visible .release-cover { filter: brightness(1.15); }
 .release-cover-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.release-cover-btn::after { content: "↓"; position: absolute; right: 4px; bottom: 4px; width: 18px; height: 18px; border-radius: 50%; background: rgba(0, 0, 0, 0.72); color: var(--white); font-size: 0.72rem; line-height: 18px; text-align: center; opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+/* Hover/focus overlay: a dark scrim over the whole cover with a large
+   import-download.svg glyph centered on top. */
+.release-cover-btn::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transition: opacity 0.15s;
+    pointer-events: none;
+}
+.release-cover-btn::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 26px;
+    height: 26px;
+    transform: translate(-50%, -50%) scale(0.9);
+    background-color: var(--white);
+    -webkit-mask: url("/static/assets/import-download.svg") center / contain no-repeat;
+    mask: url("/static/assets/import-download.svg") center / contain no-repeat;
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
+    opacity: 0;
+    transition: opacity 0.15s, transform 0.15s;
+    pointer-events: none;
+}
+.release-cover-btn:hover::before,
+.release-cover-btn:focus-visible::before { opacity: 1; }
 .release-cover-btn:hover::after,
-.release-cover-btn:focus-visible::after { opacity: 1; }
-@media (hover: none) { .release-cover-btn::after { opacity: 0.85; } }
+.release-cover-btn:focus-visible::after { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+/* Touch devices can't hover: keep a small corner badge so the cover is still
+   recognizable as a download button without dimming every cover. */
+@media (hover: none) {
+    .release-cover-btn::before { inset: auto 4px 4px auto; width: 18px; height: 18px; border-radius: 50%; background: rgba(0, 0, 0, 0.72); opacity: 0.85; }
+    .release-cover-btn::after { top: auto; left: auto; right: 6px; bottom: 6px; width: 14px; height: 14px; transform: none; opacity: 0.85; }
+}
 .release-info { flex: 1; min-width: 0; }
 .release-title { font-weight: 600; font-size: 1rem; margin-bottom: 0.2rem; display: flex; align-items: center; gap: 0.5rem; }
-.release-artist { color: var(--text-label); font-size: 0.9rem; margin-top: 0.15rem; word-break: break-word; }
+.release-artist-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.35rem; row-gap: 0.05rem; margin-top: 0.15rem; }
+.release-artist { color: var(--text-label); font-size: 0.9rem; min-width: 0; word-break: break-word; }
 .release-artist a { color: inherit; text-decoration: none; transition: color 0.2s; }
 .release-artist a:hover { color: var(--text); }
 /* Artist name doubles as the "show only this artist" filter */
@@ -338,10 +380,41 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .release-actions a { color: var(--text-dim); text-decoration: none; font-size: 0.82rem; transition: color 0.2s; }
 .release-actions a:hover { color: var(--text-soft); }
 .release-source-links { display: flex; align-items: center; gap: 0.2rem; }
-.release-actions .release-source-link { display: inline-flex; align-items: center; padding: 0.2rem; border-radius: 4px; transition: background 0.2s; }
-.release-actions .release-source-link:hover { background: rgba(var(--overlay-rgb), 0.08); }
-.release-actions .release-source-link img { width: 32px; height: 32px; opacity: 0.82; }
-.release-actions .release-source-link:hover img { opacity: 1; }
+.release-actions .release-source-link { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 0.2rem; }
+/* Highlight follows each logo's actual artwork bounds (see the SVG viewBoxes):
+   full-bleed square icons get a rounded square, while the wide/shorter Bandcamp
+   and SoundCloud marks get a tighter capsule so the ring sits evenly around the
+   visible glyph instead of the whole 24x24 viewBox. */
+.release-actions .release-source-link::before {
+    content: "";
+    position: absolute;
+    top: var(--source-ring-top, 0);
+    bottom: var(--source-ring-bottom, 0);
+    left: var(--source-ring-left, 0);
+    right: var(--source-ring-right, 0);
+    border-radius: var(--source-ring-radius, 10px);
+    background: transparent;
+    transition: background 0.2s, box-shadow 0.2s;
+    pointer-events: none;
+}
+/* Insets are the glyph's own offset inside the 24x24 viewBox scaled to the
+   32px img (x1.333), so the ring keeps a uniform 3.2px (0.2rem padding) gap
+   around the visible artwork on every side. Full-bleed marks (Apple Music,
+   Deezer) need no inset; MusicBrainz's glyph starts at x=1.418. */
+.release-actions .release-source-link[data-source="musicbrainz"] { --source-ring-left: 2px; --source-ring-right: 2px; --source-ring-radius: 10px; }
+.release-actions .release-source-link[data-source="itunes"] { --source-ring-top: 0; --source-ring-bottom: 0; --source-ring-left: 0; --source-ring-right: 0; --source-ring-radius: 10px; }
+.release-actions .release-source-link[data-source="bandcamp"] { --source-ring-top: 7px; --source-ring-bottom: 7px; --source-ring-left: 0; --source-ring-right: 0; --source-ring-radius: 8px; }
+.release-actions .release-source-link[data-source="soundcloud"] { --source-ring-top: 9px; --source-ring-bottom: 9px; --source-ring-left: 0; --source-ring-right: 0; --source-ring-radius: 999px; }
+.release-actions .release-source-link[data-source="deezer"] { --source-ring-top: 0; --source-ring-bottom: 0; --source-ring-left: 0; --source-ring-right: 0; --source-ring-radius: 10px; }
+.release-actions .release-source-link:hover::before { background: rgba(var(--overlay-rgb), 0.08); }
+.release-actions .release-source-link:focus-visible { outline: none; }
+.release-actions .release-source-link:focus-visible::before { background: rgba(var(--overlay-rgb), 0.1); box-shadow: 0 0 0 2px var(--accent); }
+/* .source-icon-inline carries a 0.3rem left margin for inline text contexts;
+   inside the centred link it would push the glyph right and make the ::before
+   highlight lopsided (8px on the left, 3.2px on the right). */
+.release-actions .release-source-link img { position: relative; z-index: 1; width: 32px; height: 32px; margin-left: 0; opacity: 0.82; transition: opacity 0.2s; }
+.release-actions .release-source-link:hover img,
+.release-actions .release-source-link:focus-visible img { opacity: 1; }
 .hint-group .hide-btn-inline { background: transparent; border: none; padding: 0.2rem; cursor: pointer; transition: opacity 0.2s, background 0.2s; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; margin-right: 0.2rem; width: 26px; height: 26px; border-radius: 4px; }
 .hint-group .hide-btn-inline img { width: 14px; height: 14px; opacity: 0.65; filter: brightness(0) invert(0.68); object-fit: contain; }
 .hint-group .hide-btn-inline .ui-icon { width: 14px; height: 14px; opacity: 0.65; }
@@ -351,7 +424,7 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .release-meta { color: var(--text-dim); font-size: 0.82rem; margin-top: 0.25rem; display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
 .release-hidden-note { color: var(--border-warm); font-size: 0.76rem; margin-top: 0.2rem; word-break: break-word; }
 .release-hidden-detail { color: var(--text-dim-2); }
-.release-credits { color: var(--text-dim); font-size: 0.78rem; margin-top: 0.15rem; word-break: break-word; }
+.release-credits { color: var(--text-dim); font-size: 0.78rem; word-break: break-word; }
 .hint-group { display: flex; align-items: center; gap: 0.15rem; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
 .expand-btn { display: inline-flex; align-items: center; gap: 0.3em; background: rgba(var(--overlay-rgb), 0.04); border: 1px solid transparent; color: var(--text-label); font-size: 0.78rem; font-weight: 500; cursor: pointer; padding: 0.22rem 0.45rem; border-radius: 5px; white-space: nowrap; transition: color 0.2s, background 0.2s, border-color 0.2s; }
 .expand-btn:hover { color: var(--text-strong); background: rgba(var(--overlay-rgb), 0.1); border-color: var(--border-emphasis); }
@@ -378,9 +451,15 @@ a.release-mb-status { text-decoration: none; font-size: 0.68rem; }
 a.release-mb-status.is-submitted { color: var(--success-bright); background: color-mix(in srgb, var(--success-bright) 14%, transparent); border: 1px solid color-mix(in srgb, var(--success-bright) 35%, transparent); }
 a.release-mb-status.is-submitted:hover { color: var(--text-strong); background: color-mix(in srgb, var(--success-bright) 22%, transparent); }
 
-/* Integrated tracklist section */
-.tracklist-section { border-top: 1px solid rgba(var(--overlay-rgb), 0.08); max-height: 0; overflow: hidden; transition: max-height 0.3s ease-out; }
-.tracklist-section.expanded { max-height: 9999px; }
+/* Integrated tracklist section. Collapsed/expanded with a 0fr -> 1fr grid
+   row so the content animates to its real height instead of jumping to a
+   huge max-height. The inner wrapper clips the content in both states. */
+.tracklist-section, .streaming-section { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.24s ease-out; }
+.tracklist-section.expanded, .streaming-section.expanded { grid-template-rows: 1fr; }
+.expand-inner { min-height: 0; overflow: hidden; opacity: 0; transition: opacity 0.18s ease-out; }
+.expand-inner::before { content: ""; display: block; border-top: 1px solid rgba(var(--overlay-rgb), 0.08); }
+.tracklist-section.expanded > .expand-inner,
+.streaming-section.expanded > .expand-inner { opacity: 1; }
 .tracklist-header { padding: 0.6rem 1rem; display: flex; justify-content: space-between; align-items: center; background: rgba(var(--overlay-rgb), 0.03); position: sticky; top: 0; z-index: 1; }
 .tracklist-title { font-size: 0.78rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; font-weight: 500; }
 .tracklist-count { font-size: 0.75rem; color: var(--text-faint); }
@@ -396,8 +475,6 @@ a.release-mb-status.is-submitted:hover { color: var(--text-strong); background: 
 .track-length { color: var(--text-faint); font-size: 0.78rem; flex-shrink: 0; min-width: 2.5rem; text-align: right; }
 
 /* Streaming links section (dedicated, separate from tracklist) */
-.streaming-section { border-top: 1px solid rgba(var(--overlay-rgb), 0.08); max-height: 0; overflow: hidden; transition: max-height 0.3s ease-out; }
-.streaming-section.expanded { max-height: 9999px; }
 .streaming-header { padding: 0.6rem 1rem; display: flex; justify-content: space-between; align-items: center; background: rgba(var(--overlay-rgb), 0.03); position: sticky; top: 0; z-index: 1; }
 .streaming-list { padding: 0.4rem 1rem 0.75rem; display: flex; flex-wrap: wrap; gap: 0.4rem; }
 
@@ -769,7 +846,9 @@ a.source-icon-btn { text-decoration: none; }
 .toast-container { position: fixed; bottom: 1.2rem; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 0.5rem; z-index: 2000; align-items: center; }
 .check-spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(0,0,0,0.3); border-top-color: var(--on-accent); border-radius: 50%; margin-right: 0.4rem; vertical-align: -1px; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.toast { background: var(--surface-raised); border: 1px solid var(--border-emphasis); color: var(--text); font-size: 0.84rem; padding: 0.6rem 0.9rem; border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,0.5); display: flex; align-items: center; gap: 0.6rem; max-width: 90vw; }
+.toast { background: var(--surface-raised); border: 1px solid var(--border-emphasis); color: var(--text); font-size: 0.84rem; padding: 0.6rem 0.9rem; border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,0.5); display: flex; align-items: center; gap: 0.6rem; max-width: 90vw; animation: toast-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1); transition: opacity 0.16s ease, transform 0.16s ease; }
+.toast.toast-leaving { opacity: 0; transform: translateY(6px); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
 .toast button { background: transparent; border: 1px solid var(--text-faint); color: var(--text-strong); font-size: 0.78rem; font-weight: 700; padding: 0.3rem 0.7rem; border-radius: 5px; cursor: pointer; white-space: nowrap; }
 .toast button:hover { background: var(--surface-active); }
 
@@ -781,6 +860,10 @@ a.source-icon-btn { text-decoration: none; }
 .nav-scan-indicator .check-spinner { margin-right: 0; width: 10px; height: 10px; border-color: rgba(var(--overlay-rgb), 0.22); border-top-color: var(--accent); }
 .panel-scrim { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 490; }
 .panel-scrim.hidden { display: none; }
+.panel-scrim:not(.hidden) { animation: fade-in 0.18s ease-out; }
+.logs-panel, .settings-panel, .assistant-panel { animation: panel-slide-in 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); }
+@keyframes panel-slide-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* Side panels expand the page on wide screens: the body gains right padding
    the width of the open panel, so the sticky header and main content sit
@@ -844,6 +927,7 @@ body.side-panel-open .toast-container { left: calc(50% - var(--side-panel-w) / 2
     display: flex;
     align-items: center;
     justify-content: center;
+    animation: fade-in 0.16s ease-out;
 }
 
 .modal.hidden {
@@ -859,6 +943,11 @@ body.side-panel-open .toast-container { left: calc(50% - var(--side-panel-w) / 2
     max-height: 80vh;
     overflow-y: auto;
     box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+    animation: modal-pop-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes modal-pop-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .modal-header {
@@ -2372,6 +2461,10 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
    change on :focus, but gain an outline on :focus-visible (mouse focus
    is unaffected). */
 input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:where(a, button, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

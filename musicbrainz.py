@@ -572,6 +572,38 @@ async def get_release_tracks(rg_id: str, main_mbid: str = "") -> list[dict]:
     return all_tracks
 
 
+async def get_release_mbid_for_release_group(rg_id: str) -> str:
+    """Resolve one release MBID inside a release group.
+
+    Cover Art Archive uploads attach to a release rather than a release group,
+    while feed rows for MusicBrainz releases store the release-group MBID.
+    Prefer the first official release returned by browse, falling back to any
+    release. Returns "" when the group has no releases or the lookup fails.
+    """
+    rg_id = str(rg_id or "").strip()
+    if not rg_id:
+        return ""
+    data = await _rate_limited_get(
+        f"{BASE_URL}/release",
+        params={
+            "release-group": rg_id,
+            "fmt": "json",
+            "limit": 25,
+        },
+    )
+    releases = data.get("releases") or []
+    if not releases:
+        return ""
+    for release in releases:
+        if (release.get("status") or "").strip().lower() == "official":
+            mbid = str(release.get("id") or "").strip()
+            if mbid:
+                return mbid
+    for release in releases:
+        mbid = str(release.get("id") or "").strip()
+        if mbid:
+            return mbid
+    return ""
 
 
 # ---------------------------------------------------------------------------

@@ -2894,6 +2894,211 @@ def annotate_musicbrainz_duplicates(rows: list[dict]) -> list[dict]:
     return rows
 
 
+# --- Duplicate cover fallback ---
+# A visible MusicBrainz release group can lack Cover Art Archive art while a
+# dedup-hidden copy from another provider already carries artwork. Feed rows
+# are annotated with that artwork (and its source metadata) so the browser can
+# swap it in when the CAA proxy answers 404, and so the card can offer a
+# pre-seeded MusicBrainz add-cover-art form.
+
+_FALLBACK_COVER_SELECT = (
+    "SELECT r.id, r.artist_id, r.source, r.title, r.release_type, r.mbid, "
+    "r.mb_url, r.artwork_url, r.is_visible, r.hidden_reason, "
+    "r.itunes_collection_id, r.deezer_album_id, r.soundcloud_track_id, "
+    "r.soundcloud_playlist_id, r.bandcamp_item_id, r.bandcamp_item_type, "
+    "a.name AS artist_name, a.bandcamp_url AS artist_bandcamp_url, "
+    "a.soundcloud_permalink AS artist_soundcloud_permalink "
+    "FROM releases r JOIN artists a ON a.id = r.artist_id "
+)
+_FALLBACK_COVER_SUMMARY_FIELDS = (
+    "id", "source", "mbid", "title", "artist_name", "artwork_url",
+)
+_fallback_cover_stamp: tuple[int, int] | None = None
+_fallback_cover_cache: dict = {}
+
+
+def _fallback_cover_state() -> dict:
+    global _fallback_cover_stamp, _fallback_cover_cache
+    stamp = _db_state_stamp()
+    if stamp != _fallback_cover_stamp:
+        _fallback_cover_stamp = stamp
+        _fallback_cover_cache = {
+            "conn": get_db(),
+            "rows": {},
+            "artists": {},
+            "neighbors": {},
+            "components": {},
+            "results": {},
+        }
+    return _fallback_cover_cache
+
+
+def _duplicate_component_ids(conn: sqlite3.Connection, release_id: int,
+                             cache: dict) -> set[int]:
+    """Release ids connected to ``release_id`` via ``duplicate_of`` links."""
+    if release_id in cache["components"]:
+        return cache["components"][release_id]
+    seen = {release_id}
+    stack = [release_id]
+    while stack:
+        current = stack.pop()
+        neighbors = cache["neighbors"].get(current)
+        if neighbors is None:
+            neighbors = []
+            row = conn.execute(
+                "SELECT duplicate_of FROM releases WHERE id = ?", (current,)
+            ).fetchone()
+            if row and row["duplicate_of"]:
+                neighbors.append(int(row["duplicate_of"]))
+            neighbors.extend(
+                int(r["id"]) for r in conn.execute(
+                    "SELECT id FROM releases WHERE duplicate_of = ?", (current,)
+                )
+            )
+            cache["neighbors"][current] = neighbors
+        for other in neighbors:
+            if other not in seen:
+                seen.add(other)
+                stack.append(other)
+    cache["components"][release_id] = seen
+    return seen
+
+
+def _cover_candidate_row(conn: sqlite3.Connection, release_id: int,
+                         cache: dict) -> dict | None:
+    if release_id in cache["rows"]:
+        return cache["rows"][release_id]
+    found = conn.execute(
+        _FALLBACK_COVER_SELECT + "WHERE r.id = ?", (release_id,)
+    ).fetchone()
+    row = dict(found) if found else None
+    if row and not str(row.get("artwork_url") or "").strip():
+        row = None
+    cache["rows"][release_id] = row
+    return row
+
+
+def _artist_cover_rows(conn: sqlite3.Connection, artist_id,
+                       cache: dict) -> list[dict]:
+    if artist_id in cache["artists"]:
+        return cache["artists"][artist_id]
+    rows = [
+        dict(r) for r in conn.execute(
+            _FALLBACK_COVER_SELECT
+            + "WHERE r.artist_id = ? AND TRIM(COALESCE(r.artwork_url, '')) != ''",
+            (artist_id,),
+        ).fetchall()
+    ]
+    cache["artists"][artist_id] = rows
+    for row in rows:
+        cache["rows"].setdefault(int(row["id"]), row)
+    return rows
+
+
+def find_duplicate_cover(row: dict) -> dict | None:
+    """Return a local duplicate row carrying artwork for a MusicBrainz row.
+
+    Candidates come from the row's ``duplicate_of`` component (both directions,
+    any chain) plus hidden same-artist dedup siblings with the same normalized
+    title and a duplicate-compatible type family. MusicBrainz candidates are
+    skipped because their own cover lives in the CAA (the thing that missed).
+    """
+    if not row or row.get("id") is None:
+        return None
+    cache = _fallback_cover_state()
+    conn = cache["conn"]
+    release_id = int(row["id"])
+    if release_id in cache["results"]:
+        return cache["results"][release_id]
+
+    row_norm = normalize_release_title(row.get("title") or "")
+    row_type = row.get("release_type") or ""
+    row_source = row.get("source") or ""
+    related = _duplicate_component_ids(conn, release_id, cache)
+
+    candidates: list[tuple[bool, dict]] = []
+    seen_ids: set[int] = set()
+    for cid in related:
+        if cid == release_id:
+            continue
+        candidate = _cover_candidate_row(conn, cid, cache)
+        if candidate is not None:
+            candidates.append((True, candidate))
+            seen_ids.add(int(candidate["id"]))
+
+    artist_id = row.get("artist_id")
+    if artist_id is not None and row_norm:
+        for candidate in _artist_cover_rows(conn, artist_id, cache):
+            cid = int(candidate["id"])
+            if cid == release_id or cid in seen_ids:
+                continue
+            if candidate.get("is_visible") != 0:
+                continue
+            if candidate.get("hidden_reason") not in (
+                HIDE_REASON_DEDUP_TITLE, HIDE_REASON_DEDUP_TRACK,
+                HIDE_REASON_DEDUP_AI,
+            ):
+                continue
+            if normalize_release_title(candidate.get("title") or "") != row_norm:
+                continue
+            if not are_duplicate_types(
+                row_type, row_source,
+                candidate.get("release_type") or "",
+                candidate.get("source") or "",
+            ):
+                continue
+            candidates.append((False, candidate))
+
+    best: tuple[tuple, dict] | None = None
+    for linked, candidate in candidates:
+        source = (candidate.get("source") or "").strip()
+        if not source or source.casefold() == "musicbrainz":
+            continue
+        if not str(candidate.get("artwork_url") or "").strip():
+            continue
+        same_title = bool(
+            row_norm
+            and normalize_release_title(candidate.get("title") or "") == row_norm
+        )
+        # A linked duplicate may have a differently punctuated title; an
+        # unlinked one must match title+type above. Prefer matching titles,
+        # then the configured source priority, then oldest row id.
+        score = (
+            0 if same_title else 1,
+            0 if linked else 1,
+            source_priority(source),
+            int(candidate["id"]),
+        )
+        if best is None or score < best[0]:
+            best = (score, candidate)
+    result = best[1] if best else None
+    cache["results"][release_id] = result
+    return result
+
+
+def annotate_duplicate_covers(rows: list[dict]) -> list[dict]:
+    """Attach ``duplicate_cover`` to MusicBrainz feed rows/members.
+
+    Callers pass fresh row copies: grouped feed members may be mutated here.
+    """
+    if not rows:
+        return rows
+    for row in rows:
+        targets = [row]
+        for member in row.get("collab_members") or []:
+            if isinstance(member, dict):
+                targets.append(member)
+        for target in targets:
+            if (target.get("source") or "musicbrainz").strip().lower() != "musicbrainz":
+                continue
+            found = find_duplicate_cover(target)
+            if found:
+                target["duplicate_cover"] = {
+                    field: found.get(field) for field in _FALLBACK_COVER_SUMMARY_FIELDS
+                }
+    return rows
+
+
 # --- MusicBrainz submission state ---
 # Submission is a human-in-the-loop handoff to MusicBrainz's own prefilled
 # Release Editor. The app only records that the editor was opened and, when

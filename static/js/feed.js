@@ -564,6 +564,31 @@ document.addEventListener("error", e => {
   }
   const initials = img.getAttribute("data-cover-fallback");
   if (initials != null) {
+    if (img.getAttribute("data-mb-cover") === "1") {
+      // MusicBrainz has no CAA cover for this release group: reveal the
+      // "Add cover art" suggestion and, when a local duplicate already has
+      // artwork, show that instead before falling back to initials.
+      const item = img.closest(".release-item");
+      const suggestion = item ? item.querySelector(".cover-art-suggest") : null;
+      if (suggestion) suggestion.classList.remove("hidden");
+      const duplicateSrc = img.getAttribute("data-fallback-src") || "";
+      if (duplicateSrc && img.dataset.fallbackTried !== "1") {
+        img.dataset.fallbackTried = "1";
+        img.src = duplicateSrc;
+        const coverBtn = img.closest(".release-cover-btn");
+        if (coverBtn) {
+          coverBtn.dataset.source = img.getAttribute("data-fallback-source") || "";
+          coverBtn.dataset.mbid = img.getAttribute("data-fallback-mbid") || "";
+          coverBtn.dataset.artworkUrl = duplicateSrc;
+          coverBtn.dataset.coverSrc = duplicateSrc;
+          const artist = img.getAttribute("data-fallback-artist");
+          const title = img.getAttribute("data-fallback-title");
+          if (artist) coverBtn.dataset.artist = artist;
+          if (title) coverBtn.dataset.title = title;
+        }
+        return;
+      }
+    }
     const fallback = document.createElement("div");
     fallback.className = "cover-fallback";
     fallback.setAttribute("aria-hidden", "true");
@@ -582,17 +607,22 @@ function showToast(message, actionLabel, actionFn, timeout = 5000) {
   if (!container) return;
   const el = document.createElement("div");
   el.className = "toast";
+  const dismiss = () => {
+    if (!el.isConnected || el.classList.contains("toast-leaving")) return;
+    el.classList.add("toast-leaving");
+    setTimeout(() => el.remove(), 180);
+  };
   const msg = document.createElement("span");
   msg.textContent = message;
   el.appendChild(msg);
   if (actionLabel && actionFn) {
     const btn = document.createElement("button");
     btn.textContent = actionLabel;
-    btn.onclick = () => { actionFn(); el.remove(); };
+    btn.onclick = () => { actionFn(); dismiss(); };
     el.appendChild(btn);
   }
   container.appendChild(el);
-  setTimeout(() => el.remove(), timeout);
+  setTimeout(dismiss, timeout);
 }
 
 function toggleArtistDropdown() {
@@ -1845,7 +1875,7 @@ function renderReleaseCard(r) {
     const seenKey = `${rowSource}|${rowUrl}`;
     if (seenSourceLinks.has(seenKey)) continue;
     seenSourceLinks.add(seenKey);
-    sourceLinkHtml.push(`<a class="release-source-link" href="${esc(rowUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(rowSource)}">${sourceIcon(rowSource, 32)}</a>`);
+    sourceLinkHtml.push(`<a class="release-source-link" data-source="${esc(rowSource)}" href="${esc(rowUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(rowSource)}">${sourceIcon(rowSource, 32)}</a>`);
   }
   const sourceLinksHtml = `<div class="release-source-links">${sourceLinkHtml.join("")}</div>`;
 
@@ -1914,6 +1944,27 @@ function renderReleaseCard(r) {
     coverRow = r;
   }
   const coverRowSource = coverRow.source || "musicbrainz";
+  // A MusicBrainz card whose CAA cover is missing can reuse a local
+  // duplicate's artwork (annotated server-side from dedup-hidden rows).
+  let coverFallback = null;
+  if (coverRowSource === "musicbrainz") {
+    if (coverRow.duplicate_cover) {
+      coverFallback = coverRow.duplicate_cover;
+    } else if (r.duplicate_cover) {
+      coverFallback = r.duplicate_cover;
+    } else {
+      for (const row of submissionRows) {
+        if ((row.source || "musicbrainz") === "musicbrainz" && row.duplicate_cover) {
+          coverFallback = row.duplicate_cover;
+          break;
+        }
+      }
+    }
+  }
+  const coverFallbackAttrs = coverFallback
+    ? ` data-fallback-src="${esc(coverFallback.artwork_url || "")}" data-fallback-source="${esc(coverFallback.source || "")}" data-fallback-mbid="${esc(coverFallback.mbid || "")}" data-fallback-artist="${esc(coverFallback.artist_name || "")}" data-fallback-title="${esc(coverFallback.title || "")}"`
+    : "";
+  const mbCoverAttrs = coverRowSource === "musicbrainz" ? ' data-mb-cover="1"' : "";
   // The cover doubles as a download button. The dialog sends the release's
   // source + artwork URL (or MBID) to the backend, which resolves a larger
   // variant from that provider's CDN.
@@ -1925,8 +1976,13 @@ function renderReleaseCard(r) {
         "cover-src": coverUrl,
         artist: coverRow.artist_name,
         title: coverRow.title,
-      })}><img class="release-cover" src="${coverUrl}" alt="" width="64" height="64" decoding="async" loading="lazy" data-cover-fallback="${esc(initialsFor(r.artist_name))}"></button>`
+      })}><img class="release-cover" src="${coverUrl}" alt="" width="64" height="64" decoding="async" loading="lazy" data-cover-fallback="${esc(initialsFor(r.artist_name))}"${mbCoverAttrs}${coverFallbackAttrs}></button>`
     : `<div class="cover-fallback" aria-hidden="true">${esc(initialsFor(r.artist_name))}</div>`;
+  // Revealed by the cover error handler only when the CAA cover is missing
+  // (never shown when the release already has artwork).
+  const coverSuggestionHtml = coverRowSource === "musicbrainz"
+    ? `<a class="release-mb-submit cover-art-suggest hidden" href="/api/releases/${encodeURIComponent(coverRow.id || r.id)}/musicbrainz/add-cover-art" target="_blank" rel="noopener" title="${coverFallback ? "Suggest this artwork as cover art on MusicBrainz" : "Add cover art to this MusicBrainz release"}" aria-label="Add cover art on MusicBrainz">${sourceIcon("musicbrainz", 16)}<span>Add cover art</span></a>`
+    : "";
 
     // Streaming links only exist for MusicBrainz-sourced releases.
   const hasStreaming = source === "musicbrainz";
@@ -1957,11 +2013,11 @@ function renderReleaseCard(r) {
       }
     }
     if (creditNames.length) {
-      creditsHtml = `<div class="release-credits">with ${creditNames.join(", ")}</div>`;
+      creditsHtml = `<span class="release-credits">with ${creditNames.join(", ")}</span>`;
     }
   } else {
     const creditNames = parseCredits(r.credits).map(c => esc(c.name)).join(", ");
-    creditsHtml = creditNames ? `<div class="release-credits">with ${creditNames}</div>` : "";
+    creditsHtml = creditNames ? `<span class="release-credits">with ${creditNames}</span>` : "";
   }
   const hiddenNote = hiddenReasonNote(r);
 
@@ -1988,8 +2044,7 @@ function renderReleaseCard(r) {
         ${coverHtml}
         <div class="release-info">
           <div class="release-title">${esc(r.title)}</div>
-          ${artistHtml}
-          ${creditsHtml}
+          <div class="release-artist-line">${artistHtml}${creditsHtml}</div>
           ${hiddenNote}
           <div class="release-meta">
             ${esc(r.release_type)} · ${esc(dateLabel)}${relativeHtml}
@@ -2001,6 +2056,7 @@ function renderReleaseCard(r) {
               ${streamBtn}
               ${calendarBtn}
               ${mbSubmissionHtml}
+              ${coverSuggestionHtml}
             </span>
           </div>
         </div>
@@ -2009,8 +2065,8 @@ function renderReleaseCard(r) {
           ${isUnseen ? `<button class="release-badge"${dataAttrs({ action: "mark-seen", id: r.id })} title="Added since your last check — click to mark seen" aria-label="Mark ${esc(r.title)} as seen">UNSEEN</button>` : ""}
         </div>
       </div>
-      <div class="tracklist-section"></div>
-      ${hasStreaming ? '<div class="streaming-section"></div>' : ''}
+      <div class="tracklist-section"><div class="expand-inner"></div></div>
+      ${hasStreaming ? '<div class="streaming-section"><div class="expand-inner"></div></div>' : ''}
     </div>
   `;
 }
@@ -2049,6 +2105,7 @@ function setCardExpanded(item, kind, isExpanded) {
 function toggleTracklist(cardEl) {
   const item = cardEl.closest(".release-item");
   const section = item.querySelector(".tracklist-section");
+  const content = section.querySelector(".expand-inner") || section;
   const releaseMbid = item.dataset.mbid;
   const releaseSource = item.dataset.source || "";
   const cacheKey = releaseCacheKey(item);
@@ -2066,21 +2123,21 @@ function toggleTracklist(cardEl) {
 
   // Check cache
   if (tracklistCache[cacheKey]) {
-    renderTracklist(section, tracklistCache[cacheKey], tracklistSourceCache[cacheKey]);
+    renderTracklist(content, tracklistCache[cacheKey], tracklistSourceCache[cacheKey]);
     return;
   }
 
   // Fetch tracks
-  section.innerHTML = '<div class="tracklist-list"><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div></div>';
+  content.innerHTML = '<div class="tracklist-list"><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div><div class="track-skeleton"><span style="width:2rem"></span><span style="flex:1"></span></div></div>';
   api(`/api/releases/${encodeURIComponent(releaseMbid)}/tracks?source=${encodeURIComponent(releaseSource)}`)
     .then(data => {
       const tracks = data.tracks;
       tracklistCache[cacheKey] = tracks;
       tracklistSourceCache[cacheKey] = data.tracklist_source || null;
-      renderTracklist(section, tracks, data.tracklist_source || null);
+      renderTracklist(content, tracks, data.tracklist_source || null);
     })
     .catch(() => {
-      section.innerHTML = `<p class="tracklist-error">Failed to load tracks. <button class="link-btn"${dataAttrs({ action: "retry-tracklist" })}>Retry</button></p>`;
+      content.innerHTML = `<p class="tracklist-error">Failed to load tracks. <button class="link-btn"${dataAttrs({ action: "retry-tracklist" })}>Retry</button></p>`;
     });
 }
 
@@ -2150,6 +2207,7 @@ function toggleStreaming(cardEl) {
   if (!item) return;
   const section = item.querySelector(".streaming-section");
   if (!section) return;
+  const content = section.querySelector(".expand-inner") || section;
 
   // Streaming links only exist for MusicBrainz-sourced releases.
   const source = item.dataset.source || "musicbrainz";
@@ -2170,7 +2228,7 @@ function toggleStreaming(cardEl) {
 
   // Check cache first
   if (streamingCache[streamingKey]) {
-    renderStreaming(section, streamingCache[streamingKey]);
+    renderStreaming(content, streamingCache[streamingKey]);
     section.classList.add("expanded");
     setCardExpanded(item, "stream", true);
     return;
@@ -2178,16 +2236,16 @@ function toggleStreaming(cardEl) {
 
   section.classList.add("expanded");
   setCardExpanded(item, "stream", true);
-  section.innerHTML = '<p class="tracklist-loading">Loading streaming links...</p>';
+  content.innerHTML = '<p class="tracklist-loading">Loading streaming links...</p>';
 
   api(`/api/releases/${encodeURIComponent(releaseMbid)}/streaming?source=${encodeURIComponent(source)}`)
     .then(data => {
       const streaming = data.streaming || [];
       streamingCache[streamingKey] = streaming;
-      renderStreaming(section, streaming);
+      renderStreaming(content, streaming);
     })
     .catch(() => {
-      section.innerHTML = '<p class="tracklist-error">Failed to load streaming links.</p>';
+      content.innerHTML = '<p class="tracklist-error">Failed to load streaming links.</p>';
     });
 }
 
