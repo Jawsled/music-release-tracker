@@ -433,6 +433,7 @@ const ACTIONS = {
   "toggle-tracklist": el => toggleTracklist(el),
   "toggle-streaming": el => toggleStreaming(el),
   "open-artwork-download": el => openArtworkDownload(el),
+  "open-mb-submit": el => openMusicBrainzSubmit(el),
   "hide-release": el => hideRelease(Number(el.dataset.id), el),
   "unhide-release": el => unhideRelease(Number(el.dataset.id), el),
   "mark-seen": el => markSeen(Number(el.dataset.id), el),
@@ -1492,6 +1493,7 @@ async function _loadMoreReleases() {
     const current = document.getElementById("release-sentinel");
     if (current) current.insertAdjacentHTML("beforebegin", cardsHtml);
     else releaseList.insertAdjacentHTML("beforeend", cardsHtml);
+    _refreshCoverArtButtons();
     _updateResultCount();
 
     if (!_releaseCursor || _releaseLoaded >= _releaseTotal) {
@@ -1515,6 +1517,60 @@ function _normalizeFilterState() {
   if (!ALL_SOURCES.includes(activeSourceFilter)) activeSourceFilter = "";
 }
 
+// Once cover art has actually been added to a submitted MusicBrainz release,
+// the Cover art button is no use — ask the Cover Art Archive (via the
+// server, cached) and remove the button when front art exists. A cancelled
+// upload leaves no art behind, so the button correctly stays.
+const MB_COVER_ART_CACHE_KEY = "mrt_mb_cover_art";
+function _loadMbCoverArtCache() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MB_COVER_ART_CACHE_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.filter(v => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+function _rememberMbCoverArt(mbid) {
+  if (!mbid) return;
+  try {
+    const known = _loadMbCoverArtCache();
+    if (known.has(mbid)) return;
+    known.add(mbid);
+    // Cover art, once attached, stays attached; keep a bounded positive-only
+    // cache so repeat feed loads skip the Cover Art Archive probe entirely.
+    localStorage.setItem(MB_COVER_ART_CACHE_KEY, JSON.stringify([...known].slice(-500)));
+  } catch { /* storage may be unavailable */ }
+}
+
+async function _refreshCoverArtButtons() {
+  const links = [...releaseList.querySelectorAll("a.release-mb-submit[data-cover-art-mbid]")];
+  if (!links.length) return;
+  const known = _loadMbCoverArtCache();
+  const byMbid = new Map();
+  const dropButton = mbid => releaseList
+    .querySelectorAll(`a.release-mb-submit[data-cover-art-mbid="${CSS.escape(mbid)}"]`)
+    .forEach(el => el.remove());
+  for (const link of links) {
+    const mbid = link.dataset.coverArtMbid;
+    if (!mbid) continue;
+    if (known.has(mbid)) {
+      dropButton(mbid);
+      continue;
+    }
+    if (!byMbid.has(mbid)) byMbid.set(mbid, link.dataset.coverArtId);
+  }
+  if (!byMbid.size) return;
+  await Promise.allSettled([...byMbid.entries()].map(async ([mbid, id]) => {
+    try {
+      const result = await api(`/api/releases/${encodeURIComponent(id)}/musicbrainz/cover-art-added?release_mbid=${encodeURIComponent(mbid)}`);
+      if (result && result.has_cover_art) {
+        _rememberMbCoverArt(mbid);
+        dropButton(mbid);
+      }
+    } catch { /* keep the button on any check failure */ }
+  }));
+}
+
 async function loadReleases() {
   // Any filter change funnels through here, so this is the one place that has
   // to persist the current filter state.
@@ -1529,8 +1585,8 @@ async function loadReleases() {
   _updateResultCount();
   _teardownReleaseObserver();
 
-  // Skeleton on first load (or when the previous state was empty); keep the
-  // existing cards softly dimmed while a filter change refreshes in place.
+  // Skeleton on first load (or when the previous state was empty); otherwise
+  // leave the existing cards in place while a filter change refreshes.
   const hadCards = !!releaseList.querySelector(".release-item:not(.release-skeleton)");
   if (hadCards) {
     releaseList.classList.add("is-loading");
@@ -1576,6 +1632,7 @@ async function loadReleases() {
 
   _releaseLoaded = releases.length;
   releaseList.innerHTML = _renderReleaseCards(releases);
+  _refreshCoverArtButtons();
   _setupReleaseObserver();
   _updateResultCount();
   updateUnseenBadge();
@@ -1709,16 +1766,31 @@ function releaseCoverUrl(r) {
   return null;
 }
 
+// Albums/EPs always offer a tracklist. A Single only does when its source
+// reports 2+ tracks: iTunes and Deezer file collections of up to several songs
+// as Singles, and those need the same expander as an EP. Legacy iTunes rows
+// stored before track_count existed, and Deezer rows (whose artist album
+// listing has no track count), have an unknown count, so keep the expander
+// available for them too (a one-track list simply shows one track; fetching
+// it also teaches the row its real count). Unknown counts on other sources
+// stay static so ordinary one-track Singles do not grow a useless button.
+const UNKNOWN_COUNT_TRACKLIST_SOURCES = new Set(["itunes", "deezer"]);
+
+function releaseHasTracklist(row) {
+  if (!row) return false;
+  if (row.release_type !== "Single") return true;
+  const count = Number(row.track_count) || 0;
+  if (count > 1) return true;
+  const unknown = row.track_count === null || row.track_count === undefined || row.track_count === "";
+  return unknown && UNKNOWN_COUNT_TRACKLIST_SOURCES.has(String(row.source || "").toLowerCase());
+}
+
 function renderReleaseCard(r) {
   const members = _collabMembers(r);
   const primaryMembers = _collabPrimaryMembers(r);
-  // Albums/EPs always offer a tracklist. A Single only does when its source
-  // reports 2+ tracks: iTunes files collections of up to four songs as
-  // Singles, and those need the same expander as an EP. Unknown counts stay
-  // static so ordinary one-track Singles do not grow a useless button.
   const hasTracklist = primaryMembers
-    ? primaryMembers.some(m => m.release_type !== "Single" || (Number(m.track_count) || 0) > 1)
-    : (r.release_type !== "Single" || (Number(r.track_count) || 0) > 1);
+    ? primaryMembers.some(releaseHasTracklist)
+    : releaseHasTracklist(r);
   const expandable = hasTracklist;
   const isUnseen = members
     ? members.some(m => m.notified === 0)
@@ -1776,6 +1848,49 @@ function renderReleaseCard(r) {
     sourceLinkHtml.push(`<a class="release-source-link" href="${esc(rowUrl)}" target="_blank" rel="noopener" title="View on ${sourceLabel(rowSource)}">${sourceIcon(rowSource, 32)}</a>`);
   }
   const sourceLinksHtml = `<div class="release-source-links">${sourceLinkHtml.join("")}</div>`;
+
+  // MusicBrainz submission is only offered when no row in the group already
+  // came from MusicBrainz, and the local DB holds no MusicBrainz duplicate
+  // of this release (hidden or role-reversed copies are invisible to this
+  // card's data, so the server flags them on the row). Submission state is
+  // shared by all grouped rows, so any opened/submitted member is reflected
+  // on the combined card.
+  const submissionRows = members || [r];
+  const hasMusicBrainzSource = submissionRows.some(
+    row => (row.source || "musicbrainz") === "musicbrainz"
+  ) || r.has_musicbrainz_duplicate === true;
+  const submittedRow = submissionRows.find(
+    row => row.mb_submission_release_mbid || row.mb_submission_submitted_at
+  );
+  const submittedMbid = submittedRow
+    ? String(submittedRow.mb_submission_release_mbid || "")
+    : "";
+  const isSubmitted = Boolean(
+    submittedRow && (submittedMbid || submittedRow.mb_submission_submitted_at)
+  );
+  const isOpened = submissionRows.some(row => row.mb_submission_opened_at);
+  let mbSubmissionHtml = "";
+  if (!hasMusicBrainzSource) {
+    if (isSubmitted) {
+      const mbUrl = submittedMbid
+        ? `https://musicbrainz.org/release/${encodeURIComponent(submittedMbid)}`
+        : "";
+      const statusInner = `${sourceIcon("musicbrainz", 16)}<span class="release-mb-status-label">Submitted</span>`;
+      mbSubmissionHtml = mbUrl
+        ? `<a class="release-mb-status is-submitted" href="${esc(mbUrl)}" target="_blank" rel="noopener" title="Submitted to MusicBrainz — view release" aria-label="Submitted to MusicBrainz — view release">${statusInner}</a>`
+        : `<span class="release-mb-status is-submitted" title="Submitted to MusicBrainz">${statusInner}</span>`;
+      // Cover art can't be seeded into the release editor, so offer the
+      // add-cover-art form (pre-seeded with the source artwork) right here.
+      const artRow = submissionRows.find(row => row.artwork_url && (row.source || "") !== "musicbrainz")
+        || submissionRows.find(row => row.artwork_url);
+      if (submittedMbid && artRow) {
+        mbSubmissionHtml += `<a class="release-mb-submit" data-cover-art-id="${esc(r.id)}" data-cover-art-mbid="${esc(submittedMbid)}" href="${esc(mbCoverArtAddUrl(submittedMbid, artRow.artwork_url, releaseViewUrl(artRow)))}" target="_blank" rel="noopener" title="Add cover art to the submitted MusicBrainz release (pre-seeded with this artwork)" aria-label="Add cover art to the submitted MusicBrainz release">${sourceIcon("musicbrainz", 16)}<span>Cover art</span></a>`;
+      }
+    } else {
+      const openLabel = isOpened ? "MB editor" : "Submit to MB";
+      mbSubmissionHtml = `<button type="button" class="release-mb-submit"${dataAttrs({ action: "open-mb-submit", id: r.id })} title="Review existing MusicBrainz releases and open a prefilled MusicBrainz editor" aria-label="${esc(openLabel)} — review existing MusicBrainz releases and open a prefilled MusicBrainz editor">${sourceIcon("musicbrainz", 16)}<span>${esc(openLabel)}</span></button>`;
+    }
+  }
 
   // Determine cover art URL (null => initials fallback instead of broken icon)
   // MusicBrainz covers go through the local disk-cached proxy: CAA is slow and
@@ -1885,6 +2000,7 @@ function renderReleaseCard(r) {
               ${trackBtn}
               ${streamBtn}
               ${calendarBtn}
+              ${mbSubmissionHtml}
             </span>
           </div>
         </div>

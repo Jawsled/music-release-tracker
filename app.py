@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 import db
 import musicbrainz
+import mb_submission
 import itunes
 import soundcloud
 import bandcamp
@@ -358,13 +359,85 @@ class iTunesArtistSearchRequest(BaseModel):
     country: str = "us"
 
 
+class MbSubmissionOpenedRequest(BaseModel):
+    ids: list[int] | None = None
+
+
 # --- Pages ---
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
+    # MusicBrainz redirects back to our redirect_uri with release_mbid added as
+    # a query parameter. Consume the one-time token server-side (so a refresh
+    # cannot re-mark anything) and hand the outcome to the frontend for a toast
+    # and feed refresh. The query string is stripped in the browser afterwards.
+    mb_return = None
+    mb_token = str(request.query_params.get("mb_submit") or "").strip()
+    mb_release_mbid = str(request.query_params.get("release_mbid") or "").strip()
+    if mb_token or mb_release_mbid:
+        if not mb_token:
+            mb_return = {
+                "status": "error",
+                "message": "MusicBrainz returned without a submission token. "
+                           "Nothing was marked as submitted.",
+            }
+        elif not mb_release_mbid:
+            db.pop_mb_submission_pending(mb_token)
+            mb_return = {
+                "status": "cancelled",
+                "message": "MusicBrainz did not return a release ID, so nothing "
+                           "was marked as submitted.",
+            }
+        elif not mb_submission.valid_uuid(mb_release_mbid):
+            db.pop_mb_submission_pending(mb_token)
+            mb_return = {
+                "status": "error",
+                "message": "MusicBrainz returned an invalid release ID. "
+                           "Nothing was marked as submitted.",
+            }
+        else:
+            ids = db.pop_mb_submission_pending(mb_token)
+            rows = [row for row in (db.get_release_with_artist(rid) for rid in ids) if row]
+            if not rows:
+                mb_return = {
+                    "status": "error",
+                    "message": "This MusicBrainz submission link expired or was "
+                               "already used. If you submitted the release, open "
+                               "it on MusicBrainz to verify.",
+                }
+            else:
+                row_ids = [row["id"] for row in rows]
+                db.mark_mb_submission_submitted(row_ids, mb_release_mbid)
+                title = rows[0].get("title") or "release"
+                artist = rows[0].get("artist_name") or ""
+                label = f"{artist} — {title}" if artist else title
+                _add_log(
+                    "INFO",
+                    f"MusicBrainz submission recorded: {label} "
+                    f"(release {mb_release_mbid}, {len(row_ids)} row(s))",
+                )
+                art_row = next(
+                    (row for row in rows if row.get("artwork_url")), rows[0]
+                )
+                mb_return = {
+                    "status": "submitted",
+                    "release_mbid": mb_release_mbid,
+                    "release_url": f"{mb_submission.MB_RELEASE_URL}{mb_release_mbid}",
+                    "cover_art_url": mb_submission.cover_art_add_url(
+                        mb_release_mbid,
+                        art_row.get("artwork_url") or "",
+                        mb_submission.release_view_url(art_row),
+                    ),
+                    "count": len(row_ids),
+                    "title": title,
+                    "artist": artist,
+                    "message": f"Recorded MusicBrainz submission for “{label}”.",
+                }
     # Modern Starlette signature (>=0.29): request first, template name
     # second. The old (name, context) form is removed in Starlette 1.x.
-    return templates.TemplateResponse(request, "index.html")
+    return templates.TemplateResponse(
+        request, "index.html", {"mb_submit_return": mb_return}
+    )
 
 
 # --- Artist endpoints ---
@@ -2738,6 +2811,9 @@ async def list_releases(
         releases = db.get_releases(
             **filters, sort=sort, limit=limit, cursor=raw_cursor
         )
+        # Hidden duplicates of MB entries (chains included) are not
+        # candidates either; flag them locally, no MusicBrainz call.
+        db.annotate_musicbrainz_duplicates(releases)
         total = db.count_releases(**filters)
         next_cursor = (
             _encode_cursor(releases[-1], sort)
@@ -2745,23 +2821,29 @@ async def list_releases(
         )
     else:
         # Fold cross-artist copies of the same collaboration release into one
-        # visual card. Regroup the full filtered set on each request so copies
-        # split across page boundaries still combine, then paginate the
-        # resulting cards with the same keyset cursor contract.
-        all_rows = db.get_releases(**filters, sort=sort)
-        grouped = db.group_collaboration_releases(all_rows)
-        total = len(grouped)
+        # visual card. The grouped full set is cached per DB revision, so
+        # paging and filter toggles reuse it instead of regrouping all rows;
+        # copies split across page boundaries still combine.
+        grouped, total = db.get_grouped_releases(**filters, sort=sort)
         today = date.today().isoformat()
         group_cursor = _normalize_group_cursor(raw_cursor, sort, today)
         if group_cursor:
-            grouped = [
+            remaining = [
                 row for row in grouped
                 if _release_row_after_cursor(row, group_cursor, sort, today)
             ]
-        releases = grouped[:limit]
+        else:
+            remaining = grouped
+        # Copy the page rows before annotating/stripping fields: the cache
+        # shares row dicts across requests.
+        releases = [dict(row) for row in remaining[:limit]]
+        # Local candidacy check: suppress the Submit button when the DB
+        # already holds a MusicBrainz duplicate (hidden or role-reversed).
+        # One batched local query — MusicBrainz is never contacted here.
+        db.annotate_musicbrainz_duplicates(releases)
         next_cursor = (
             _encode_cursor(releases[-1], sort)
-            if len(grouped) > limit and releases else ""
+            if len(remaining) > limit and releases else ""
         )
     # X-Total-Count lets the UI show "N of M"; X-Next-Cursor (empty on the
     # last page) tells it whether to keep paging.
@@ -3390,6 +3472,13 @@ async def get_release_tracks(release_id: str, source: str = ""):
             content={"mbid": release_id, "tracks": [], "error": msg},
         )
     tracks = _fill_tracks_from_stored_titles(tracks, release)
+    # Learn the row's real track count from the fetched list. Older rows
+    # stored before track_count existed (notably iTunes Singles, which can
+    # contain 2-4 songs) and Deezer rows (whose artist album listing has no
+    # track count) otherwise keep an unknown count and never show the
+    # Tracklist expander on a fresh load.
+    if tracks:
+        db.update_release_track_count(release["id"], len(tracks))
 
     # A hidden duplicate may carry the fuller list (e.g. MusicBrainz slowly
     # filling in a pre-release album while Apple Music already has all
@@ -3425,6 +3514,216 @@ async def get_release_tracks(release_id: str, source: str = ""):
         "tracks": result_tracks,
         "tracklist_source": served_source,
     }
+
+
+def _mb_submission_group_rows(anchor: dict, ids_value) -> list[dict]:
+    """Resolve the anchor row plus requested grouped row ids, existing only."""
+    ids: list[int] = []
+    if isinstance(ids_value, str):
+        raw_parts = ids_value.split(",")
+    elif isinstance(ids_value, (list, tuple)):
+        raw_parts = list(ids_value)
+    else:
+        raw_parts = []
+    for part in raw_parts:
+        try:
+            number = int(str(part).strip())
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number not in ids:
+            ids.append(number)
+    if anchor["id"] not in ids:
+        ids.insert(0, anchor["id"])
+    rows: list[dict] = []
+    for rid in ids:
+        row = anchor if rid == anchor["id"] else db.get_release_with_artist(rid)
+        if row:
+            rows.append(row)
+    return rows
+
+
+async def _mb_submission_tracks(row: dict) -> tuple[list[dict], list[str]]:
+    """Load seed tracks for a release without failing the whole preview."""
+    warnings: list[str] = []
+    fetched: list[dict] = []
+    fetch_error = False
+    source_label = mb_submission.source_label(row.get("source"))
+    try:
+        fetched = await cache.cached(
+            f"tracks:{row['id']}",
+            cache.tracks_ttl(row.get("release_date") or ""),
+            lambda: _fetch_source_tracks(row, str(row["id"])),
+            validate=_tracklist_is_complete,
+        )
+    except Exception as e:
+        fetch_error = True
+        warnings.append(
+            f"Could not fetch the live tracklist from {source_label}: "
+            f"{_error_message(e)}"
+        )
+    tracks = _fill_tracks_from_stored_titles(fetched, row)
+    if fetch_error and tracks:
+        warnings.append(
+            "Using the stored track titles from this app instead of the live "
+            "tracklist; some track lengths may be missing."
+        )
+    return tracks, warnings
+
+
+@app.get("/api/releases/{release_id}/musicbrainz/preview")
+async def preview_musicbrainz_submission(
+    request: Request,
+    release_id: int,
+    ids: str = Query(""),
+):
+    """Build a MusicBrainz Release Editor seed and duplicate review payload.
+
+    The release_id is the app's internal row id (numeric provider ids collide
+    across sources). ``ids`` optionally lists the other rows in a grouped
+    collaboration card so their artist credits and submission state travel
+    with the card.
+    """
+    anchor = db.get_release_with_artist(release_id)
+    if not anchor:
+        raise HTTPException(status_code=404, detail="Release not found")
+
+    group_rows = _mb_submission_group_rows(anchor, ids)
+    for row in group_rows:
+        if (row.get("source") or "").strip().lower() == "musicbrainz":
+            raise HTTPException(
+                status_code=409,
+                detail="This release already exists in MusicBrainz; open its "
+                       "MusicBrainz link instead of submitting a duplicate.",
+            )
+    # Local check first (no MusicBrainz call): a hidden or role-reversed
+    # MusicBrainz duplicate of any group row means an entry already exists.
+    if db.has_local_musicbrainz_duplicate(group_rows):
+        raise HTTPException(
+            status_code=409,
+            detail="This release already has a MusicBrainz entry (local "
+                   "duplicate found); open its MusicBrainz link instead of "
+                   "submitting a duplicate.",
+        )
+
+    state = mb_submission.submission_state(group_rows)
+
+    token = ""
+    redirect_uri = ""
+    if not state["submitted"]:
+        token = db.create_mb_submission_pending([row["id"] for row in group_rows])
+        if token:
+            base = str(request.base_url).rstrip("/")
+            redirect_uri = f"{base}/?mb_submit={quote(token, safe='')}"
+
+    # Tracklist fetch (source API) and duplicate check (MusicBrainz) are
+    # independent; run them together so neither waits on the other's pacing.
+    (tracks, track_warnings), duplicates = await asyncio.gather(
+        _mb_submission_tracks(anchor),
+        mb_submission.find_duplicates(anchor, group_rows),
+    )
+    # Reuse an existing release group when the duplicate check found one for
+    # this artist/title instead of always creating a new release group.
+    release_group_mbid = mb_submission.pick_release_group_mbid(
+        duplicates.get("matches") or []
+    )
+    seed, summary, seed_warnings = mb_submission.build_release_seed(
+        anchor,
+        group_rows,
+        tracks,
+        redirect_uri=redirect_uri,
+        release_group_mbid=release_group_mbid,
+    )
+    warnings = [*track_warnings, *seed_warnings]
+    source = (anchor.get("source") or "").strip().lower()
+    direct_url = mb_submission.direct_source_url(anchor)
+
+    return {
+        "release_id": anchor["id"],
+        "ids": [row["id"] for row in group_rows],
+        "group": [
+            {
+                "id": row["id"],
+                "source": row.get("source") or "",
+                "title": row.get("title") or "",
+                "artist_name": row.get("artist_name") or "",
+                "artist_id": row.get("artist_id"),
+            }
+            for row in group_rows
+        ],
+        "source": {
+            "source": source,
+            "label": mb_submission.source_label(source),
+            "direct_url": direct_url,
+            "view_url": mb_submission.release_view_url(anchor),
+        },
+        "state": state,
+        "can_submit": not state["submitted"] and bool(token),
+        "token": token,
+        "action_url": mb_submission.MB_RELEASE_ADD_URL,
+        "seed": seed,
+        "summary": summary,
+        "warnings": warnings,
+        "duplicates": duplicates,
+        "requires_ack": bool(duplicates.get("matches") or not duplicates.get("checked")),
+    }
+
+
+@app.post("/api/releases/{release_id}/musicbrainz/opened")
+async def mark_musicbrainz_submission_opened(
+    release_id: int,
+    body: MbSubmissionOpenedRequest,
+):
+    """Record that the prefilled MusicBrainz editor was opened for these rows."""
+    anchor = db.get_release_with_artist(release_id)
+    if not anchor:
+        raise HTTPException(status_code=404, detail="Release not found")
+
+    group_rows = _mb_submission_group_rows(anchor, body.ids or [])
+    for row in group_rows:
+        if (row.get("source") or "").strip().lower() == "musicbrainz":
+            raise HTTPException(
+                status_code=409,
+                detail="This release is already in MusicBrainz.",
+            )
+    if db.has_local_musicbrainz_duplicate(group_rows):
+        raise HTTPException(
+            status_code=409,
+            detail="This release already has a MusicBrainz entry (local "
+                   "duplicate found).",
+        )
+    row_ids = [row["id"] for row in group_rows]
+    opened_at = db.mark_mb_submission_opened(row_ids)
+    return {"status": "ok", "ids": row_ids, "opened_at": opened_at}
+
+
+@app.get("/api/releases/{release_id}/musicbrainz/cover-art-added")
+async def cover_art_added(release_id: int, release_mbid: str = ""):
+    """Whether the submitted MusicBrainz release already has front cover art.
+
+    The Cover art button only makes sense until art exists, so cards ask
+    this on load and drop the button when the Cover Art Archive answers
+    positively. A cancelled upload leaves no art, so the button stays.
+    """
+    anchor = db.get_release_with_artist(release_id)
+    if not anchor:
+        raise HTTPException(status_code=404, detail="Release not found")
+    mbid = str(release_mbid or "").strip()
+    if not mb_submission.valid_uuid(mbid):
+        return {"has_cover_art": False}
+
+    async def _fetch_cover_art() -> dict:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.head(
+                    f"https://coverartarchive.org/release/{mbid}/front"
+                )
+            return {"has_cover_art": resp.status_code == 200}
+        except Exception:
+            return {"has_cover_art": False}
+
+    return await cache.cached(
+        f"cover-art:{mbid}", cache.TTL_COVER_ART, _fetch_cover_art
+    )
 
 
 @app.get("/api/releases/{release_id}/streaming")

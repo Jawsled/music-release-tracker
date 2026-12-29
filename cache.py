@@ -41,6 +41,12 @@ TTL_ARTIST_FACTS = 30 * 24 * 3600  # 30 days
 # a week for settled back catalogues, a day while releases are still fresh.
 TTL_CATALOG = 7 * 24 * 3600     # 7 days
 TTL_CATALOG_FRESH = 24 * 3600   # 1 day
+# MusicBrainz duplicate checks happen right before a human submits a release;
+# a short TTL keeps a repeated preview quick without hiding a very recent edit.
+TTL_DUPLICATE_CHECK = 5 * 60     # 5 minutes
+# Whether a submitted release already has cover art (Cover Art Archive HEAD);
+# short enough that a just-added upload hides its button on the next load.
+TTL_COVER_ART = 5 * 60          # 5 minutes
 
 
 def _is_fresh_date(date_str: str) -> bool:

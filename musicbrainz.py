@@ -399,6 +399,119 @@ async def get_artists_by_url(resource_url: str) -> list[dict]:
     return results
 
 
+def _format_artist_credit(artist_credit) -> str:
+    """Render a MusicBrainz artist-credit list as its display string."""
+    if not isinstance(artist_credit, list):
+        return ""
+    parts: list[str] = []
+    for entry in artist_credit:
+        if not isinstance(entry, dict):
+            continue
+        artist = entry.get("artist") or {}
+        name = entry.get("name") or artist.get("name") or ""
+        if not name:
+            continue
+        join_phrase = entry.get("joinphrase") or ""
+        parts.append(f"{name}{join_phrase}")
+    return "".join(parts).strip()
+
+
+def _release_candidate(rel: dict) -> dict:
+    """Normalize a MusicBrainz release object for duplicate checks."""
+    rg = rel.get("release-group") or {}
+    return {
+        "mbid": rel.get("id", ""),
+        "title": rel.get("title", ""),
+        "date": rel.get("date", "") or rg.get("first-release-date", ""),
+        "status": rel.get("status", ""),
+        "type": rg.get("primary-type", "") or rg.get("type", ""),
+        "release_group_mbid": rg.get("id", ""),
+        "release_group_title": rg.get("title", ""),
+        "artist": _format_artist_credit(
+            rel.get("artist-credit") or rg.get("artist-credit")
+        ),
+    }
+
+
+async def get_releases_by_url(resource_url: str) -> list[dict]:
+    """Return MusicBrainz releases linked to an external resource URL.
+
+    Used to detect an exact source-link match before offering to create a
+    release. MusicBrainz answers 404 when the URL is not linked to anything;
+    that is treated as no match so callers can continue their own searches.
+    """
+    try:
+        data = await _rate_limited_get(
+            f"{BASE_URL}/url",
+            params={
+                "resource": resource_url,
+                "inc": "release-rels",
+                "fmt": "json",
+            },
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return []
+        raise
+
+    seen: set[str] = set()
+    results: list[dict] = []
+    for relation in data.get("relations") or []:
+        if relation.get("target-type") != "release":
+            continue
+        release = relation.get("release") or {}
+        candidate = _release_candidate(release)
+        mbid = candidate.get("mbid")
+        if not mbid or mbid in seen:
+            continue
+        seen.add(mbid)
+        results.append(candidate)
+    return results
+
+
+async def search_release_groups(query: str, limit: int = 10) -> list[dict]:
+    """Search MusicBrainz release groups for a Lucene query."""
+    data = await _rate_limited_get(
+        f"{BASE_URL}/release-group",
+        params={"query": query, "fmt": "json", "limit": int(limit)},
+    )
+    results: list[dict] = []
+    for rg in data.get("release-groups") or []:
+        if not isinstance(rg, dict):
+            continue
+        mbid = rg.get("id", "")
+        if not mbid:
+            continue
+        results.append({
+            "mbid": mbid,
+            "title": rg.get("title", ""),
+            "date": rg.get("first-release-date", ""),
+            "type": rg.get("primary-type", ""),
+            "artist": _format_artist_credit(rg.get("artist-credit")),
+        })
+    return results
+
+
+async def search_releases(query: str, limit: int = 10) -> list[dict]:
+    """Search MusicBrainz releases for a Lucene query."""
+    data = await _rate_limited_get(
+        f"{BASE_URL}/release",
+        params={"query": query, "fmt": "json", "limit": int(limit)},
+    )
+    results: list[dict] = []
+    seen: set[str] = set()
+    for rel in data.get("releases") or []:
+        if not isinstance(rel, dict):
+            continue
+        candidate = _release_candidate(rel)
+        mbid = candidate.get("mbid")
+        if not mbid or mbid in seen:
+            continue
+        seen.add(mbid)
+        results.append(candidate)
+    return results
+
+
 async def get_release_tracks(rg_id: str, main_mbid: str = "") -> list[dict]:
     """Fetch tracks for a release group from MusicBrainz.
 

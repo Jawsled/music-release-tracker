@@ -108,9 +108,9 @@ app.soundcloud.get_playlist_tracks = fake_sc_tracks
 app.soundcloud.get_release_tracks = fake_sc_tracks
 
 
-async def call_tracks(release_id):
+async def call_tracks(release_id, source=""):
     """Call the endpoint coroutine directly; return (status, payload_dict)."""
-    resp = await app.get_release_tracks(release_id)
+    resp = await app.get_release_tracks(release_id, source)
     if isinstance(resp, JSONResponse):
         return resp.status_code, json.loads(resp.body)
     return 200, resp
@@ -327,6 +327,30 @@ check("SC placeholder tracklist is not stored in cache",
 itunes_complete = [{"number": "1", "title": "Bonus Track", "length": 9000}]
 check("complete upstream list is returned untouched",
       app._fill_tracks_from_stored_titles(itunes_complete, {"track_titles": json.dumps(sc_titles)}) == itunes_complete)
+
+# ---------- 14. Deezer Singles learn their track count on demand ----------
+dz_id = mk_release(
+    "deezer", "DZ Two Song Single", "Single", "2026-11-23",
+    mbid="7770001", deezer_album_id=7770001,
+)
+dz_calls = []
+
+
+async def stub_deezer_tracks(album_id):
+    dz_calls.append(str(album_id))
+    return [
+        {"number": "1", "title": "DZ One", "length": 180000, "credits": []},
+        {"number": "2", "title": "DZ Two", "length": 190000, "credits": []},
+    ]
+
+
+app.deezer.get_album_tracks = stub_deezer_tracks
+status, data = asyncio.run(call_tracks("7770001", "deezer"))
+check("Deezer Single endpoint fetches tracks with source scoping",
+      status == 200 and [t["title"] for t in data["tracks"]] == ["DZ One", "DZ Two"]
+      and dz_calls == ["7770001"], f"got {status} / {dz_calls}")
+check("Deezer Single learns track_count from fetched tracks",
+      rel_row(dz_id)["track_count"] == 2)
 
 print()
 if FAILURES:

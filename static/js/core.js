@@ -129,6 +129,21 @@ function sourceIcon(source, size = 16) {
   return raw(`<img src="${src}" alt="" class="source-icon-inline" style="width:${size}px;height:${size}px;">`);
 }
 
+// Cover art can't be seeded into the release editor (it lives in the Cover
+// Art Archive, attached to an existing release MBID), so after submission we
+// open the add-cover-art form pre-seeded with the source artwork via the
+// Enhanced Cover Art Uploads userscript's x_seed format. Without that
+// userscript the extra query params are ignored and the plain form opens.
+function mbCoverArtAddUrl(releaseMbid, artworkUrl, originUrl) {
+  const base = `https://musicbrainz.org/release/${encodeURIComponent(releaseMbid)}/add-cover-art`;
+  if (!artworkUrl) return base;
+  const params = new URLSearchParams();
+  params.set("x_seed.image.0.url", artworkUrl);
+  params.set("x_seed.image.0.types", "[1]");
+  if (originUrl) params.set("x_seed.origin", originUrl);
+  return `${base}?${params.toString()}`;
+}
+
 // Deezer search results and tracked artists use the backend's numeric ID and
 // canonical profile URL. Build the profile URL when only the ID is present.
 function deezerArtistId(artist) {

@@ -14,6 +14,11 @@ if (getRoute() === "feed" && !parseHash().params.toString()) {
 
 const { route: initialRoute, params: initialParams } = parseHash();
 navigateTo(initialRoute, initialParams);   // sets the initial tab and loads its data
+// MusicBrainz redirects back here with ?mb_submit=…&release_mbid=…; the server
+// already recorded the submission and injected the outcome for a toast.
+if (typeof handleMbSubmitReturn === "function") {
+  handleMbSubmitReturn(window.__MB_SUBMIT_RETURN__);
+}
 updateUnseenBadge();
 loadSettings();
 refreshEnabledSources();
@@ -30,7 +35,7 @@ document.addEventListener("keydown", e => {
     target.tagName === "INPUT" || target.tagName === "TEXTAREA" ||
     target.tagName === "SELECT" || target.isContentEditable
   )) return;
-  const modalOpen = ["confirm-modal", "artwork-modal", "link-source-modal", "calendar-modal"].some(id => {
+  const modalOpen = ["confirm-modal", "artwork-modal", "link-source-modal", "calendar-modal", "mb-submit-modal"].some(id => {
     const el = document.getElementById(id);
     return el && !el.classList.contains("hidden");
   });

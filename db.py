@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
 import sqlite3
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -23,6 +25,44 @@ _conn: sqlite3.Connection | None = None
 # While > 0, write helpers defer commits so a whole unit of work (one
 # artist's scan/import) lands in a single transaction. See batch().
 _batch_depth = 0
+
+# MRT_LOWER is called for every row by search/sort queries, but artist names
+# repeat heavily; memoize the mapping so the Python callback is nearly free.
+_lower_cache: dict[str, str] = {}
+
+
+def _mrt_lower(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    lowered = _lower_cache.get(value)
+    if lowered is None:
+        lowered = value.lower()
+        if len(_lower_cache) >= 4096:
+            _lower_cache.clear()
+        _lower_cache[value] = lowered
+    return lowered
+
+
+def _db_state_stamp() -> tuple[int, int]:
+    """Cheap token that changes whenever DB state changes.
+
+    ``conn.total_changes`` catches writes made through this process's shared
+    connection immediately (including uncommitted rows inside batch() and
+    settings written to ``meta``). ``PRAGMA data_version`` changes when another
+    connection commits, covering external changes and any other process.
+    """
+    conn = get_db()
+    try:
+        total_changes = int(conn.total_changes)
+    except (sqlite3.Error, TypeError, ValueError):
+        total_changes = 0
+    try:
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        data_version = 0
+    return (total_changes, data_version)
 
 
 class _TaskReentrantLock:
@@ -98,9 +138,7 @@ def get_db() -> sqlite3.Connection:
         # SQLite's LOWER()/LIKE only fold ASCII. Search and artist sorting
         # should also match accented letters ("edith" / "Édith"), so use a
         # Python-side lowercasing helper for those columns.
-        _conn.create_function(
-            "MRT_LOWER", 1, lambda value: (value or "").lower()
-        )
+        _conn.create_function("MRT_LOWER", 1, _mrt_lower)
         _conn.execute("PRAGMA foreign_keys = ON")
         _conn.execute("PRAGMA journal_mode = WAL")
         # Local single-user app: NORMAL is durability-safe under WAL (a power
@@ -222,6 +260,9 @@ def init_db():
         "ALTER TABLE releases ADD COLUMN track_count INTEGER",
         "ALTER TABLE artists ADD COLUMN mb_confirmed_links TEXT DEFAULT ''",
         "ALTER TABLE artists ADD COLUMN links_checked_at TEXT DEFAULT ''",
+        "ALTER TABLE releases ADD COLUMN mb_submission_opened_at TEXT DEFAULT ''",
+        "ALTER TABLE releases ADD COLUMN mb_submission_submitted_at TEXT DEFAULT ''",
+        "ALTER TABLE releases ADD COLUMN mb_submission_release_mbid TEXT DEFAULT ''",
     ]
     for sql in migrations:
         try:
@@ -331,6 +372,7 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_releases_unseen ON releases(notified, is_visible)",
         "CREATE INDEX IF NOT EXISTS idx_releases_visible_date ON releases(is_visible, release_date, first_seen_at)",
         "CREATE INDEX IF NOT EXISTS idx_releases_hidden_reason ON releases(is_visible, hidden_reason)",
+        "CREATE INDEX IF NOT EXISTS idx_releases_duplicate_of ON releases(duplicate_of)",
         "CREATE INDEX IF NOT EXISTS idx_artists_mbid ON artists(mbid)",
         "CREATE INDEX IF NOT EXISTS idx_artists_itunes ON artists(itunes_artist_id)",
         "CREATE INDEX IF NOT EXISTS idx_artists_sc ON artists(soundcloud_permalink)",
@@ -1505,8 +1547,15 @@ def get_releases(
         date_to=date_to,
     )
 
+    if sort not in ("date", "recent", "artist", "oldest", "newest"):
+        sort = "date"
+    # The Python-lowercased artist key is only needed for artist sort/cursors;
+    # omitting it for date/recent feeds avoids running it for every row.
+    artist_sort_sql = (
+        "MRT_LOWER(a.name) as artist_sort_key, " if sort == "artist" else ""
+    )
     query = (
-        "SELECT r.*, a.name as artist_name, MRT_LOWER(a.name) as artist_sort_key, "
+        "SELECT r.*, a.name as artist_name, " + artist_sort_sql +
         "a.mbid as artist_mbid, "
         "a.soundcloud_permalink as artist_soundcloud_permalink, "
         "a.bandcamp_url as artist_bandcamp_url, "
@@ -1520,8 +1569,6 @@ def get_releases(
     )
 
     today = date.today().isoformat()
-    if sort not in ("date", "recent", "artist", "oldest", "newest"):
-        sort = "date"
     if cursor and cursor[0] not in ("date", "recent", "artist"):
         cursor = _legacy_cursor(cursor, today)
 
@@ -1602,7 +1649,8 @@ _COLLAB_MEMBER_FIELDS = (
     "artwork_url", "credits", "itunes_collection_id", "soundcloud_track_id",
     "soundcloud_playlist_id", "bandcamp_item_id", "bandcamp_item_type",
     "deezer_album_id", "track_count", "artist_bandcamp_url",
-    "artist_soundcloud_permalink",
+    "artist_soundcloud_permalink", "mb_submission_opened_at",
+    "mb_submission_submitted_at", "mb_submission_release_mbid",
 )
 
 
@@ -1897,6 +1945,46 @@ def group_collaboration_releases(rows: list[dict]) -> list[dict]:
         ]
         output.append(representative)
     return output
+
+
+# Feed requests regroup the full filtered set on every page/filter toggle so
+# collaboration copies split across page boundaries still fold together. The
+# result only depends on the filter/sort plus DB state, so keep a few recent
+# grouped feeds keyed by (state stamp, sort, filters). Cache entries are
+# invalidated immediately by any feed-relevant write via _db_state_stamp().
+_FEED_GROUP_CACHE_MAX = 4
+_feed_group_cache: "OrderedDict[tuple, tuple[list[dict], int]]" = OrderedDict()
+
+
+def get_grouped_releases(
+    sort: str = "date", **filters
+) -> tuple[list[dict], int]:
+    """Return ``(grouped_rows, total)`` for the feed, with an LRU cache.
+
+    The returned row dicts are shared with the cache: callers must copy any
+    row they mutate before annotating or stripping fields.
+    """
+    if sort not in ("date", "recent", "artist", "oldest", "newest"):
+        sort = "date"
+    key_parts = []
+    for name in sorted(filters):
+        value = filters[name]
+        if isinstance(value, list):
+            value = tuple(value)
+        key_parts.append((name, value))
+    cache_key = (_db_state_stamp(), sort, tuple(key_parts))
+    cached = _feed_group_cache.get(cache_key)
+    if cached is not None:
+        _feed_group_cache.move_to_end(cache_key)
+        return cached
+
+    rows = get_releases(sort=sort, **filters)
+    grouped = group_collaboration_releases(rows)
+    result = (grouped, len(grouped))
+    _feed_group_cache[cache_key] = result
+    while len(_feed_group_cache) > _FEED_GROUP_CACHE_MAX:
+        _feed_group_cache.popitem(last=False)
+    return result
 
 
 def get_visible_release_ids(
@@ -2630,6 +2718,349 @@ def get_release_by_id(release_id: str, source: str | None = None) -> dict | None
     return dict(row) if row else None
 
 
+# --- MusicBrainz submission candidacy (local only) ---
+# A release that already has a MusicBrainz entry must never be offered as a
+# submission candidate. MusicBrainz itself is slow, so candidacy is decided
+# purely from local state. Rows form equivalence classes under two duplicate
+# signals, both of which the dedup pass uses:
+#   1. ``duplicate_of`` links (in either direction, any depth), and
+#   2. same artist + normalized title + duplicate-compatible type
+#      (Album/EP cross-source, exact type otherwise).
+# A candidate is blocked when its class contains any MusicBrainz-sourced
+# row — so MB = iTunes = SoundCloud chains block the SoundCloud copy even
+# when only one link is a recorded ``duplicate_of`` and the other is just
+# a title/family match. Neighbourhoods are fetched on demand and shared
+# across a page's candidates; no MusicBrainz requests are made.
+
+
+# Equivalence lookups are reused across requests until feed-relevant DB state
+# changes, so paging/annotating the same rows does not reload artist
+# neighbourhoods every time.
+_mb_equiv_stamp: tuple[int, int] | None = None
+_mb_equiv_cache: dict = {}
+
+
+def _mb_equivalence_cache() -> dict:
+    global _mb_equiv_stamp, _mb_equiv_cache
+    stamp = _db_state_stamp()
+    if stamp != _mb_equiv_stamp:
+        _mb_equiv_stamp = stamp
+        _mb_equiv_cache = {
+            "conn": get_db(),
+            "rows": {},
+            "artists": {},
+            "reverse": {},
+            "node_results": {},
+            "results": {},
+        }
+    return _mb_equiv_cache
+
+
+def _equivalence_reaches_musicbrainz(candidate_id: int, cache: dict | None = None) -> bool:
+    """Whether the candidate's equivalence class contains a MusicBrainz row.
+
+    Walks ``duplicate_of`` edges both ways and title/family matches,
+    fetching only the neighbourhood it actually touches (rows by id, rows
+    pointing at a row, and rows of the same artist). MB = iTunes =
+    SoundCloud equivalence is transitive regardless of which mechanism
+    hid which copy. ``cache`` is shared across candidates in one pass so
+    repeated artist neighbourhoods are fetched once.
+    """
+    if cache is None:
+        cache = _mb_equivalence_cache()
+    elif cache.get("conn") is not get_db():
+        # A caller-supplied cache from another connection cannot be reused.
+        cache = _mb_equivalence_cache()
+    if candidate_id in cache.get("results", {}):
+        return cache["results"][candidate_id]
+    conn = cache.setdefault("conn", get_db())
+    row_cache = cache.setdefault("rows", {})
+    artist_cache = cache.setdefault("artists", {})
+    reverse_cache = cache.setdefault("reverse", {})
+
+    def row_by_id(rid: int) -> dict | None:
+        if rid not in row_cache:
+            found = conn.execute(
+                "SELECT id, artist_id, title, release_type, source, duplicate_of "
+                "FROM releases WHERE id = ?", (rid,)).fetchone()
+            row_cache[rid] = dict(found) if found else None
+        return row_cache[rid]
+
+    def rows_for_artist(artist_id) -> list[dict]:
+        if artist_id not in artist_cache:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, artist_id, title, release_type, source, duplicate_of "
+                "FROM releases WHERE artist_id = ?", (artist_id,)).fetchall()]
+            buckets: dict[str, list[dict]] = {}
+            for r in rows:
+                row_cache.setdefault(r["id"], r)
+                key = normalize_release_title(r.get("title") or "")
+                if key:
+                    buckets.setdefault(key, []).append(r)
+            artist_cache[artist_id] = {"rows": rows, "buckets": buckets}
+        return artist_cache[artist_id]["rows"]
+
+    def title_matches(artist_id, title_key: str) -> list[dict]:
+        rows_for_artist(artist_id)
+        return artist_cache[artist_id]["buckets"].get(title_key, [])
+
+    def reverse_of(rid: int) -> list[int]:
+        if rid not in reverse_cache:
+            reverse_cache[rid] = [r["id"] for r in conn.execute(
+                "SELECT id FROM releases WHERE duplicate_of = ?", (rid,))]
+        return reverse_cache[rid]
+
+    node_results = cache.setdefault("node_results", {})
+    visited: set[int] = set()
+    stack = [candidate_id]
+    result = False
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if current in node_results:
+            if node_results[current]:
+                result = True
+                break
+            continue  # component already explored: no MB in it
+        row = row_by_id(current)
+        if not row:
+            continue
+        if current != candidate_id and \
+                (row.get("source") or "").strip().lower() == "musicbrainz":
+            result = True
+            break
+        if row.get("duplicate_of"):
+            stack.append(row["duplicate_of"])
+        stack.extend(reverse_of(current))
+        title_key = normalize_release_title(row.get("title") or "")
+        if title_key:
+            for other in title_matches(row.get("artist_id"), title_key):
+                if other["id"] == current:
+                    continue
+                if are_duplicate_types(
+                        row.get("release_type") or "", row.get("source") or "",
+                        other.get("release_type") or "", other.get("source") or ""):
+                    stack.append(other["id"])
+    # Every visited node shares the candidate's component, so its MB
+    # reachability (excluding itself) is the same outcome — memoize it.
+    for node_id in visited:
+        node_row = row_cache.get(node_id)
+        if node_row and (node_row.get("source") or "").strip().lower() != "musicbrainz":
+            node_results[node_id] = result
+    cache.setdefault("results", {})[candidate_id] = result
+    return result
+
+
+def has_local_musicbrainz_duplicate(rows: list[dict]) -> bool:
+    """Whether any of ``rows`` already has a MusicBrainz duplicate locally."""
+    cache = _mb_equivalence_cache()
+    return any(
+        (r.get("source") or "").strip().lower() != "musicbrainz"
+        and r.get("id") is not None
+        and _equivalence_reaches_musicbrainz(int(r["id"]), cache)
+        for r in rows or []
+    )
+
+
+def annotate_musicbrainz_duplicates(rows: list[dict]) -> list[dict]:
+    """Set ``has_musicbrainz_duplicate`` on each feed row (local queries).
+
+    Grouped collaboration cards are checked for every member, not just the
+    representative, since a hidden MusicBrainz copy may sit under a
+    co-artist. MusicBrainz-sourced rows are never candidates.
+    """
+    if not rows:
+        return rows
+    keys: list[tuple[dict, dict]] = []  # (output row, candidate row)
+    for row in rows:
+        candidates = [row]
+        for member in row.get("collab_members") or []:
+            if isinstance(member, dict):
+                candidates.append(member)
+        for candidate in candidates:
+            if candidate.get("id") is not None:
+                keys.append((row, candidate))
+    if not keys:
+        return rows
+    for row in rows:
+        row["has_musicbrainz_duplicate"] = False
+    cache = _mb_equivalence_cache()
+    for row, candidate in keys:
+        if (candidate.get("source") or "").strip().lower() != "musicbrainz" \
+                and _equivalence_reaches_musicbrainz(int(candidate["id"]), cache):
+            row["has_musicbrainz_duplicate"] = True
+    return rows
+
+
+# --- MusicBrainz submission state ---
+# Submission is a human-in-the-loop handoff to MusicBrainz's own prefilled
+# Release Editor. The app only records that the editor was opened and, when
+# MusicBrainz redirects back with release_mbid, the resulting release MBID.
+# Credentials are never stored because the user signs in on MusicBrainz.
+
+MB_SUBMISSION_PENDING_PREFIX = "mb_submit:"
+MB_SUBMISSION_PENDING_TTL_HOURS = 48
+
+
+def _clean_release_ids(release_ids) -> list[int]:
+    ids: list[int] = []
+    for value in release_ids or []:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0 and number not in ids:
+            ids.append(number)
+    return ids
+
+
+def mark_mb_submission_opened(release_ids) -> str:
+    """Record the first time the prefilled MusicBrainz editor was opened."""
+    ids = _clean_release_ids(release_ids)
+    if not ids:
+        return ""
+    now = _now_iso()
+    placeholders = ",".join("?" * len(ids))
+    conn = get_db()
+    conn.execute(
+        "UPDATE releases SET mb_submission_opened_at = ? "
+        "WHERE COALESCE(mb_submission_opened_at, '') = '' "
+        f"AND id IN ({placeholders})",
+        [now, *ids],
+    )
+    _maybe_commit()
+    return now
+
+
+def mark_mb_submission_submitted(release_ids, release_mbid: str) -> str:
+    """Record a submission MBID returned by MusicBrainz's redirect_uri."""
+    ids = _clean_release_ids(release_ids)
+    mbid = str(release_mbid or "").strip()
+    if not ids or not mbid:
+        return ""
+    now = _now_iso()
+    placeholders = ",".join("?" * len(ids))
+    conn = get_db()
+    conn.execute(
+        "UPDATE releases SET "
+        "mb_submission_submitted_at = CASE "
+        "WHEN COALESCE(mb_submission_submitted_at, '') = '' THEN ? "
+        "ELSE mb_submission_submitted_at END, "
+        "mb_submission_release_mbid = ?, "
+        "mb_submission_opened_at = CASE "
+        "WHEN COALESCE(mb_submission_opened_at, '') = '' THEN ? "
+        "ELSE mb_submission_opened_at END "
+        f"WHERE id IN ({placeholders})",
+        [now, mbid, now, *ids],
+    )
+    _maybe_commit()
+    return now
+
+
+def get_releases_by_submission_mbid(release_mbid: str) -> list[dict]:
+    """Return release rows recorded as submitted under one MB release MBID."""
+    mbid = str(release_mbid or "").strip()
+    if not mbid:
+        return []
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT r.id, r.title, r.artist_id, r.source, "
+        "r.mb_submission_opened_at, r.mb_submission_submitted_at, "
+        "r.mb_submission_release_mbid, a.name as artist_name "
+        "FROM releases r JOIN artists a ON r.artist_id = a.id "
+        "WHERE r.mb_submission_release_mbid = ? ORDER BY r.id",
+        (mbid,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_musicbrainz_releases_for_artists(artist_ids) -> list[dict]:
+    """List MusicBrainz-sourced rows for the given artists (for duplicate checks)."""
+    ids = _clean_release_ids(artist_ids)
+    if not ids:
+        return []
+    placeholders = ",".join("?" * len(ids))
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT r.id, r.artist_id, r.source, r.mbid, r.title, r.release_type, "
+        "r.release_date, r.mb_url, r.is_visible, r.hidden_reason, "
+        "a.name as artist_name "
+        "FROM releases r JOIN artists a ON r.artist_id = a.id "
+        "WHERE r.source = 'musicbrainz' "
+        f"AND r.artist_id IN ({placeholders}) ORDER BY r.id",
+        ids,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_mb_submission_pending(release_ids) -> str:
+    """Create a short-lived redirect token mapping back to grouped release rows."""
+    ids = _clean_release_ids(release_ids)
+    if not ids:
+        return ""
+    token = secrets.token_urlsafe(18)
+    now = datetime.now(timezone.utc)
+    cutoff = (
+        now - timedelta(hours=MB_SUBMISSION_PENDING_TTL_HOURS)
+    ).isoformat()
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT key, value FROM meta WHERE key LIKE ?",
+        (f"{MB_SUBMISSION_PENDING_PREFIX}%",),
+    ).fetchall()
+    for row in rows:
+        expired = False
+        try:
+            payload = json.loads(row["value"])
+            created = str(payload.get("created_at") or "") if isinstance(payload, dict) else ""
+            expired = not created or created < cutoff
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            conn.execute("DELETE FROM meta WHERE key = ?", (row["key"],))
+    payload = {"ids": ids, "created_at": now.isoformat()}
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (f"{MB_SUBMISSION_PENDING_PREFIX}{token}", json.dumps(payload)),
+    )
+    _maybe_commit()
+    return token
+
+
+def pop_mb_submission_pending(token: str) -> list[int]:
+    """Consume a redirect token and return its release row ids (or [])."""
+    token = str(token or "").strip()
+    if not token:
+        return []
+    key = f"{MB_SUBMISSION_PENDING_PREFIX}{token}"
+    conn = get_db()
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return []
+    conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+    _maybe_commit()
+    try:
+        payload = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return _clean_release_ids(payload)
+    created = str(payload.get("created_at") or "")
+    try:
+        created_dt = datetime.fromisoformat(created)
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return []
+    age = datetime.now(timezone.utc) - created_dt
+    if age > timedelta(hours=MB_SUBMISSION_PENDING_TTL_HOURS):
+        return []
+    return _clean_release_ids(payload.get("ids"))
+
+
 # --- API response cache ---
 # Persisted TTL cache for on-demand upstream reads (tracklists, streaming
 # links, an artist's MB links). Entries are keyed "<kind>:<args>" and carry an
@@ -2686,6 +3117,23 @@ def update_release_track_titles(release_id: int, track_titles: list[str]):
     )
     _maybe_commit()
 
+
+
+def update_release_track_count(release_id: int, track_count: int | None) -> bool:
+    """Persist a learned track count (e.g. after an on-demand track fetch)."""
+    value = _track_count_value(track_count)
+    if value is None:
+        return False
+    conn = get_db()
+    cur = conn.execute(
+        "UPDATE releases SET track_count = ? "
+        "WHERE id = ? AND COALESCE(track_count, 0) != ?",
+        (value, int(release_id), value),
+    )
+    changed = bool(cur.rowcount)
+    if changed:
+        _maybe_commit()
+    return changed
 
 
 def update_release_mb_url(release_id: int, mb_url: str):

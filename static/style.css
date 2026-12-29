@@ -54,6 +54,7 @@
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: padding-right 0.2s ease; }
+body.modal-open { overflow: hidden; }
 header { background: linear-gradient(135deg, var(--surface) 0%, var(--surface-dim) 100%); padding: 1.2rem 2rem; border-bottom: 1px solid rgba(var(--overlay-rgb), 0.1); }
 header h1 { font-size: 1.3rem; font-weight: 600; color: var(--text-heading); margin-bottom: 0.75rem; }
 nav { display: flex; gap: 0.5rem; }
@@ -271,7 +272,9 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .release-item:hover { transform: translateY(-2px); box-shadow: 0 8px 25px rgba(0,0,0,0.4); }
 .release-item.unseen { border-left: 3px solid var(--accent); }
 .release-item.is-hidden { opacity: 0.65; }
-.release-list.is-loading { opacity: 0.55; pointer-events: none; transition: opacity 0.15s ease; }
+/* Keep the current cards fully opaque while a filter change refreshes in
+   place. Dimming the whole list for a fast local request read as a dark flash. */
+.release-list.is-loading { pointer-events: none; }
 .release-sentinel { color: var(--text-faint); font-size: 0.82rem; text-align: center; padding: 1.25rem 0; min-height: 1px; }
 
 /* Feed loading skeleton (first load / empty state refresh) */
@@ -361,7 +364,19 @@ main { max-width: 800px; margin: 0 auto; padding: 1.5rem; }
 .tracks-hint:hover { color: var(--text-heading); }
 .stream-hint { color: var(--text-dim); font-size: 0.75rem; cursor: pointer; }
 .stream-hint:hover { color: var(--text-heading); }
-.release-actions { display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
+.release-actions { display: flex; align-items: center; gap: 0.4rem; flex-shrink: 1; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+
+/* MusicBrainz submission action + opened/submitted status on release cards */
+.release-mb-submit { display: inline-flex; align-items: center; gap: 0.22rem; background: rgba(var(--overlay-rgb), 0.04); border: 1px solid var(--border-strong); color: var(--text-label); font: inherit; font-size: 0.68rem; font-weight: 600; cursor: pointer; padding: 0.18rem 0.35rem; border-radius: 5px; white-space: nowrap; text-decoration: none; transition: color 0.2s, background 0.2s, border-color 0.2s; }
+.release-mb-submit img { width: 16px; height: 16px; opacity: 0.85; }
+.release-mb-submit:hover { color: var(--text-strong); background: rgba(var(--overlay-rgb), 0.1); border-color: var(--border-emphasis); }
+.release-mb-submit:hover img { opacity: 1; }
+.release-mb-submit:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.release-mb-status { display: inline-flex; align-items: center; gap: 0.22rem; font-size: 0.68rem; font-weight: 700; padding: 0.18rem 0.35rem; border-radius: 5px; white-space: nowrap; text-decoration: none; }
+.release-mb-status img { width: 16px; height: 16px; opacity: 0.9; }
+a.release-mb-status { text-decoration: none; font-size: 0.68rem; }
+a.release-mb-status.is-submitted { color: var(--success-bright); background: color-mix(in srgb, var(--success-bright) 14%, transparent); border: 1px solid color-mix(in srgb, var(--success-bright) 35%, transparent); }
+a.release-mb-status.is-submitted:hover { color: var(--text-strong); background: color-mix(in srgb, var(--success-bright) 22%, transparent); }
 
 /* Integrated tracklist section */
 .tracklist-section { border-top: 1px solid rgba(var(--overlay-rgb), 0.08); max-height: 0; overflow: hidden; transition: max-height 0.3s ease-out; }
@@ -874,7 +889,7 @@ body.side-panel-open .toast-container { left: calc(50% - var(--side-panel-w) / 2
 /* Album art download modal */
 .artwork-modal-content { width: 420px; }
 .artwork-preview-row { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1rem; }
-.artwork-preview { width: 88px; height: 88px; border-radius: 10px; object-fit: cover; background: var(--border); flex-shrink: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.35); }
+.artwork-preview { width: 88px; height: 88px; border-radius: 8px; object-fit: cover; background: var(--border); flex-shrink: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.35); }
 .artwork-meta { min-width: 0; }
 .artwork-release { color: var(--text-strong); font-weight: 600; font-size: 0.95rem; line-height: 1.35; word-break: break-word; }
 .artwork-artist { color: var(--text-muted); font-size: 0.85rem; margin-top: 0.2rem; word-break: break-word; }
@@ -887,6 +902,123 @@ body.side-panel-open .toast-container { left: calc(50% - var(--side-panel-w) / 2
 .artwork-hint { color: var(--text-dim); font-size: 0.78rem; margin: 0.35rem 0 0.9rem; }
 .artwork-hint.error { color: var(--danger-bright); }
 .artwork-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+
+/* MusicBrainz submission modal */
+.mb-submit-modal-content { width: 640px; }
+.mb-submit-loading { color: var(--text-muted); font-size: 0.86rem; padding: 0.75rem 0; text-align: center; }
+.mb-submit-error { color: var(--danger-bright); font-size: 0.86rem; line-height: 1.45; margin-bottom: 0.75rem; }
+.mb-submit-error p { margin: 0 0 0.5rem; }
+.mb-submit-release { margin-bottom: 0.75rem; }
+.mb-submit-release-title { color: var(--text-strong); font-weight: 700; font-size: 1rem; word-break: break-word; }
+.mb-submit-release-meta { color: var(--text-muted); font-size: 0.82rem; margin-top: 0.15rem; word-break: break-word; }
+.mb-submit-banner { padding: 0.55rem 0.7rem; border-radius: 8px; font-size: 0.82rem; line-height: 1.45; margin-bottom: 0.85rem; border-left: 3px solid var(--border-warm); background: var(--bg-deep); color: var(--text-soft); }
+.mb-submit-banner.is-submitted { border-left-color: var(--success-bright); background: color-mix(in srgb, var(--success-bright) 10%, var(--bg-deep)); }
+.mb-submit-banner.is-opened { border-left-color: var(--accent); }
+.mb-submit-banner a { color: var(--text-strong); font-weight: 600; }
+.mb-submit-banner-soft { display: block; color: var(--text-muted); font-size: 0.78rem; margin-top: 0.15rem; }
+.mb-submit-section { margin-bottom: 0.9rem; }
+.mb-submit-section-title { font-size: 0.74rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 0.35rem; }
+.mb-submit-section-hint { color: var(--text-muted); font-size: 0.78rem; line-height: 1.4; margin: 0 0 0.45rem; }
+.mb-submit-ok { padding: 0.45rem 0.6rem; border-radius: 8px; background: color-mix(in srgb, var(--success-bright) 10%, transparent); border: 1px solid color-mix(in srgb, var(--success-bright) 30%, transparent); color: var(--text-soft); font-size: 0.8rem; line-height: 1.4; }
+.mb-submit-warning-note { border-left: 2px solid var(--warn); background: var(--bg-deep); color: var(--text-soft); font-size: 0.8rem; line-height: 1.45; padding: 0.45rem 0.6rem; border-radius: 8px; margin-bottom: 0.5rem; }
+.mb-submit-match-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.mb-submit-match { background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: 8px; padding: 0.45rem 0.55rem; font-size: 0.8rem; }
+.mb-submit-match.is-exact { border-color: var(--warn); }
+.mb-submit-match-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; }
+.mb-submit-match-head a { color: var(--text-strong); font-weight: 600; text-decoration: none; word-break: break-word; }
+.mb-submit-match-head a:hover { text-decoration: underline; }
+.mb-submit-match-kind, .mb-submit-match-flag { font-size: 0.66rem; font-weight: 700; padding: 0.08rem 0.3rem; border-radius: 3px; background: var(--bg-deep); color: var(--text-label); border: 1px solid var(--border); text-transform: uppercase; letter-spacing: 0.02em; white-space: nowrap; }
+.mb-submit-match.is-exact .mb-submit-match-flag { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.mb-submit-match-meta { color: var(--text-muted); font-size: 0.76rem; margin-top: 0.2rem; word-break: break-word; }
+.mb-submit-match-id { color: var(--text-faint); font-size: 0.7rem; margin-top: 0.15rem; font-family: "SF Mono", "Fira Code", "Consolas", monospace; word-break: break-all; }
+.mb-submit-match-id a { color: var(--text-label); }
+.mb-submit-match-actions { display: flex; justify-content: flex-end; margin-top: 0.35rem; }
+.mb-submit-use-rg { padding: 0.18rem 0.4rem; border: 1px solid var(--border-strong); border-radius: 5px; font-size: 0.72rem; text-decoration: none; }
+.mb-submit-use-rg:hover { border-color: var(--border-emphasis); }
+.mb-submit-use-rg.is-selected { color: var(--success-bright); border-color: color-mix(in srgb, var(--success-bright) 40%, var(--border)); background: color-mix(in srgb, var(--success-bright) 10%, transparent); }
+.mb-submit-warning-list { margin: 0; padding: 0 0 0 1.1rem; color: var(--text-soft); font-size: 0.8rem; line-height: 1.45; display: flex; flex-direction: column; gap: 0.25rem; }
+.mb-submit-fields { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 0.3rem 0.6rem; margin: 0; font-size: 0.82rem; line-height: 1.4; }
+.mb-submit-fields dt { color: var(--text-dim); font-weight: 600; }
+.mb-submit-fields dd { color: var(--text-soft); margin: 0; min-width: 0; word-break: break-word; }
+.mb-submit-fields dd a { color: var(--text-label); text-decoration: underline; word-break: break-all; }
+.mb-submit-meta-soft { color: var(--text-muted); }
+.mb-submit-mbid { font-size: 0.62rem; font-weight: 700; padding: 0.05rem 0.25rem; border-radius: 3px; background: var(--bg-deep); border: 1px solid var(--border-strong); color: var(--text-label); vertical-align: middle; }
+.mb-submit-track-count { color: var(--text-soft); margin-bottom: 0.2rem; }
+.mb-submit-tracks { margin: 0; padding: 0; list-style: none; max-height: 140px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-deep); }
+.mb-submit-tracks li { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.22rem 0.45rem; border-bottom: 1px solid rgba(var(--overlay-rgb), 0.05); font-size: 0.78rem; }
+.mb-submit-tracks li:last-child { border-bottom: none; }
+.mb-submit-track-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-track); }
+.mb-submit-track-length { color: var(--text-faint); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.mb-submit-edit-note-label { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin: 0.65rem 0 0.25rem; }
+.mb-submit-edit-note { background: var(--bg-deep); border: 1px solid var(--border); border-radius: 8px; padding: 0.45rem 0.55rem; color: var(--text-muted); font-size: 0.76rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.mb-submit-note { color: var(--text-muted); font-size: 0.78rem; line-height: 1.45; margin: 0.5rem 0 0.75rem; }
+.mb-submit-edit-error { color: var(--danger-bright); font-size: 0.8rem; line-height: 1.45; padding: 0.45rem 0.6rem; border-radius: 8px; border-left: 2px solid var(--danger-bright); background: var(--bg-deep); margin-bottom: 0.75rem; }
+/* Editable prefill fields */
+.mb-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.55rem 0.7rem; }
+.mb-edit-span2 { grid-column: 1 / -1; }
+.mb-edit-field { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.82rem; }
+.mb-edit-field > span { color: var(--text-dim); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.mb-edit-field input, .mb-edit-field select, .mb-edit-field textarea {
+  background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: 5px;
+  color: var(--text); font: inherit; padding: 0.4rem 0.5rem; width: 100%; box-sizing: border-box;
+}
+.mb-edit-field input:focus, .mb-edit-field select:focus, .mb-edit-field textarea:focus {
+  outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--border-emphasis);
+}
+.mb-edit-field input.is-invalid, .mb-edit-field select.is-invalid, .mb-edit-field textarea.is-invalid,
+.mb-edit-artist-row input.is-invalid, .mb-edit-track-row input.is-invalid {
+  border-color: var(--danger-bright);
+}
+.mb-edit-field input.is-invalid:focus, .mb-edit-artist-row input.is-invalid:focus, .mb-edit-track-row input.is-invalid:focus {
+  outline-color: var(--danger-bright);
+}
+.mb-edit-field textarea { resize: vertical; min-height: 3.2rem; line-height: 1.45; }
+.mb-edit-hint { color: var(--text-muted); font-size: 0.72rem; line-height: 1.4; }
+.mb-edit-cover-art img { display: block; border-radius: 8px; border: 1px solid var(--border-strong); margin-bottom: 0.35rem; }
+.mb-edit-date-row { display: flex; gap: 0.4rem; }
+.mb-edit-date-row input { flex: 1 1 0; min-width: 0; }
+.mb-edit-group { margin-top: 0.7rem; }
+.mb-edit-group-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; }
+.mb-edit-group-head span { color: var(--text-dim); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.mb-edit-artist-row, .mb-edit-track-row { display: flex; gap: 0.4rem; align-items: center; margin-bottom: 0.35rem; }
+.mb-edit-artist-row input, .mb-edit-track-row input {
+  background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: 5px;
+  color: var(--text); font: inherit; padding: 0.38rem 0.5rem; box-sizing: border-box;
+}
+.mb-edit-artist-row input:focus, .mb-edit-track-row input:focus {
+  outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--border-emphasis);
+}
+.mb-edit-artist-name { flex: 1 1 0; min-width: 0; }
+.mb-edit-artist-mbid { flex: 1.4 1 0; min-width: 0; font-family: "SF Mono", "Fira Code", "Consolas", monospace; font-size: 0.74rem; }
+.mb-edit-track-number { color: var(--text-faint); font-size: 0.78rem; width: 1.6rem; flex-shrink: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.mb-edit-track-title { flex: 1 1 0; min-width: 0; }
+.mb-edit-track-length { width: 5.5rem; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.mb-edit-move {
+  background: transparent; border: 1px solid var(--border-strong); border-radius: 5px;
+  color: var(--text-dim); cursor: pointer; font-size: 0.78rem; line-height: 1; padding: 0.34rem 0.4rem;
+}
+.mb-edit-move:hover:not(:disabled) { color: var(--text-strong); border-color: var(--border-emphasis); }
+.mb-edit-move:disabled { opacity: 0.35; cursor: default; }
+.mb-edit-move:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-edit-remove {
+  background: transparent; border: 1px solid var(--border-strong); border-radius: 5px;
+  color: var(--text-dim); cursor: pointer; font-size: 0.9rem; line-height: 1; padding: 0.3rem 0.45rem;
+}
+.mb-edit-remove:hover { color: var(--danger-bright); border-color: var(--danger-bright); }
+.mb-edit-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-submit-ack { display: flex; align-items: flex-start; gap: 0.45rem; background: var(--bg-deep); border: 1px solid var(--border-warm); border-radius: 8px; padding: 0.5rem 0.6rem; color: var(--text-soft); font-size: 0.8rem; line-height: 1.4; margin-bottom: 0.85rem; cursor: pointer; }
+.mb-submit-ack input { margin: 0.15rem 0 0; accent-color: var(--accent); width: 14px; height: 14px; flex-shrink: 0; cursor: pointer; }
+.mb-submit-actions { display: flex; justify-content: flex-end; gap: 0.5rem; align-items: center; }
+.mb-submit-actions .check-btn { padding: 0.45rem 0.85rem; font-size: 0.82rem; }
+@media (max-width: 600px) {
+    .mb-submit-modal-content { max-width: 96vw; }
+    .mb-submit-fields { grid-template-columns: 1fr; gap: 0.1rem; }
+    .mb-submit-fields dt { margin-top: 0.35rem; }
+    .mb-edit-grid { grid-template-columns: 1fr; }
+    .mb-edit-artist-row, .mb-edit-track-row { flex-wrap: wrap; }
+    .mb-edit-artist-name, .mb-edit-track-title { flex-basis: 100%; }
+    .mb-submit-actions { flex-wrap: wrap; }
+}
 
 /* Calendar subscribe modal */
 .calendar-modal-content { width: 560px; }
