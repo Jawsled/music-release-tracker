@@ -1,4 +1,4 @@
-"""One-off verification for the tracklist superset fallback + dynamic TTL.
+r"""One-off verification for the tracklist superset fallback + dynamic TTL.
 
 Run from the project root with the bundled venv python:
     & .venv-run\Scripts\python.exe verify_dedup_fallback.py

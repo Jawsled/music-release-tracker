@@ -983,6 +983,10 @@ check("assistant: find_dedup_candidates payload",
       and {"artists_scanned", "total_candidates", "returned",
            "truncated", "candidates"} <= set(cres)
       and len(cres.get("candidates") or []) <= 5, repr(cres))
+check("assistant: find_dedup_candidates asks for every duplicate-group copy",
+      "EVERY remaining copy" in str(cres.get("note") or "")
+      and "hides only one release row" in str(cres.get("note") or ""),
+      repr(cres.get("note")))
 if cres.get("candidates"):
     pair = cres["candidates"][0]
     check("assistant: candidate pair shape",
@@ -1075,6 +1079,14 @@ check("assistant prompt requires dedup proposal cards",
       "propose_dedup_hide" in sysp
       and "Never auto-hide" in sysp
       and "do not mention the configured source priority order" in sysp)
+check("assistant prompt requires every copy in a duplicate group",
+      "one card per song or duplicate group" in sysp
+      and "EVERY remaining copy" in sysp
+      and "hides only one release row" in sysp)
+check("assistant card-claim detector catches export hallucination",
+      app._assistant_claims_cards(
+          "The confirmation cards are generated as interactive UI elements "
+          "within the chat history rather than as plain text."))
 check("assistant prompt forbids asking before proposing dedup cards",
       "NEVER ask the user for permission before " in sysp
       and "Should I propose the candidates?" in sysp
@@ -1288,6 +1300,402 @@ check("assistant turn: permission question is corrected with cards",
           for p in retry_props
       ),
       repr(retryres))
+
+# A model that says "none are duplicates" after one non-matching page must be
+# nudged to keep paging with offset=next_offset until it finds a plausible pair
+# (or has_more=false), instead of ending the turn early.
+pg_artist = mk_artist("Paging Duplicate Artist")
+pg_mb = mk_release("musicbrainz", "Harbor Lights", "Album", "2024-10-01", pg_artist)
+pg_it = mk_release("itunes", "Harbor Lights (feat. Guest)", "Album", "2024-10-01", pg_artist)
+real_execute_async = assistant_tools.execute_tool_async
+paging_calls = []
+
+
+async def paging_execute_async(name, arguments):
+    if name == "find_dedup_candidates":
+        args = json.loads(arguments or "{}")
+        offset = int(args.get("offset") or 0)
+        limit = int(args.get("limit") or 25)
+        paging_calls.append(offset)
+        if offset == 0:
+            return {
+                "artists_scanned": 1,
+                "total_candidates": 30,
+                "offset": 0,
+                "returned": limit,
+                "limit": limit,
+                "has_more": True,
+                "next_offset": limit,
+                "truncated": True,
+                "note": "page 0",
+                "next_page_hint": "continue",
+                "candidates": [{
+                    "artist_id": pg_artist,
+                    "artist": "Paging Duplicate Artist",
+                    "a": {"release_id": 900001, "title": "A", "source": "itunes"},
+                    "b": {"release_id": 900002, "title": "B", "source": "itunes"},
+                    "protected_release_id": None,
+                }],
+            }
+        return {
+            "artists_scanned": 1,
+            "total_candidates": 30,
+            "offset": offset,
+            "returned": 1,
+            "limit": limit,
+            "has_more": False,
+            "next_offset": None,
+            "truncated": False,
+            "note": "last page",
+            "next_page_hint": "done",
+            "candidates": [{
+                "artist_id": pg_artist,
+                "artist": "Paging Duplicate Artist",
+                "a": {"release_id": pg_it, "title": "Harbor Lights (feat. Guest)",
+                      "source": "itunes"},
+                "b": {"release_id": pg_mb, "title": "Harbor Lights",
+                      "source": "musicbrainz"},
+                "protected_release_id": None,
+            }],
+        }
+    return await real_execute_async(name, arguments)
+
+
+paging_prompts = []
+
+
+async def paging_chat(messages, *, tools=None, config=None, **kwargs):
+    paging_prompts.append([m.get("content") for m in messages])
+    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    user_msgs = [m.get("content") for m in messages if m.get("role") == "user"]
+    if not tool_msgs:
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_page_0",
+                "type": "function",
+                "function": {
+                    "name": "find_dedup_candidates",
+                    "arguments": json.dumps({"limit": 25, "offset": 0}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    nudged = any(
+        "produced no proposal and more pairs remain" in str(u)
+        for u in user_msgs
+    )
+    if len(tool_msgs) == 1 and not nudged:
+        return {
+            "content": "None of the candidates are duplicates.",
+            "finish_reason": "stop",
+        }
+    if len(tool_msgs) == 1 and nudged:
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_page_next",
+                "type": "function",
+                "function": {
+                    "name": "find_dedup_candidates",
+                    "arguments": json.dumps({"limit": 25, "offset": 25}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    if len(tool_msgs) == 2:
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_page_prop",
+                "type": "function",
+                "function": {
+                    "name": "propose_dedup_hide",
+                    "arguments": json.dumps({
+                        "release_a_id": pg_it,
+                        "release_b_id": pg_mb,
+                        "reason": "Same track, feature suffix only.",
+                    }),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    return {
+        "content": "Found a duplicate and prepared a confirmation card.",
+        "finish_reason": "stop",
+    }
+
+
+assistant_tools.execute_tool_async = paging_execute_async
+llm.chat = paging_chat
+try:
+    paging_res = asyncio.run(app._run_assistant_chat(
+        [{"role": "user", "content": "Find duplicates and keep going until you find some."}],
+        llm.get_config(),
+    ))
+finally:
+    llm.chat = fake_chat
+    assistant_tools.execute_tool_async = real_execute_async
+paging_props = [e.get("proposal") for e in (paging_res.get("trace") or [])
+                if isinstance(e.get("proposal"), dict)]
+check("assistant turn: non-matching page auto-continues to next_offset",
+      paging_res.get("status") == "ok"
+      and paging_calls[:2] == [0, 25]
+      and any(
+          "produced no proposal and more pairs remain" in str(m)
+          and "offset=25" in str(m)
+          for call in paging_prompts for m in call
+      )
+      and any(
+          p.get("kind") == "dedup_hide"
+          and (p.get("hide") or {}).get("release_id") == pg_it
+          for p in paging_props
+      ),
+      repr((paging_calls, paging_res)))
+
+# After the tool-round budget is exhausted while reviewing candidates, the
+# server gives the model a proposal-only rescue round so cards are still
+# created from the pages already returned (and find_dedup_candidates is not
+# offered again, so it cannot keep paging forever).
+rs_artist = mk_artist("Rescue Card Artist")
+rs_mb = mk_release("musicbrainz", "Afterglow", "Single", "2024-11-01", rs_artist)
+rs_it = mk_release("itunes", "Afterglow (feat. Guest) - Single", "Single",
+                   "2024-11-01", rs_artist)
+rescue_find_results = []
+
+
+async def rescue_execute_async(name, arguments):
+    if name == "find_dedup_candidates":
+        args = json.loads(arguments or "{}")
+        offset = int(args.get("offset") or 0)
+        rescue_find_results.append(offset)
+        return {
+            "artists_scanned": 1,
+            "total_candidates": 999,
+            "offset": offset,
+            "returned": 1,
+            "limit": 25,
+            "has_more": True,
+            "next_offset": offset + 25,
+            "truncated": True,
+            "note": "fake candidate page",
+            "next_page_hint": "continue",
+            "candidates": [{
+                "artist_id": rs_artist,
+                "artist": "Rescue Card Artist",
+                "a": {"release_id": rs_it, "title": "Afterglow (feat. Guest)",
+                      "source": "itunes"},
+                "b": {"release_id": rs_mb, "title": "Afterglow",
+                      "source": "musicbrainz"},
+                "protected_release_id": None,
+            }],
+        }
+    return await real_execute_async(name, arguments)
+
+
+rescue_tool_sets = []
+rescue_prompts = []
+
+
+async def rescue_chat(messages, *, tools=None, config=None, **kwargs):
+    names = [
+        ((t.get("function") or {}).get("name") or "")
+        for t in (tools or [])
+    ]
+    rescue_tool_sets.append(names)
+    rescue_prompts.append(str(messages[-1].get("content") or ""))
+    if "find_dedup_candidates" in names:
+        count = sum(1 for m in messages if m.get("role") == "tool")
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": f"call_rescue_find_{count}",
+                "type": "function",
+                "function": {
+                    "name": "find_dedup_candidates",
+                    "arguments": json.dumps({"offset": count * 25}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    if "propose_dedup_hide" in names:
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_rescue_prop",
+                "type": "function",
+                "function": {
+                    "name": "propose_dedup_hide",
+                    "arguments": json.dumps({
+                        "release_a_id": rs_it,
+                        "release_b_id": rs_mb,
+                        "reason": "Same track, feature suffix only.",
+                    }),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    return {
+        "content": "Prepared a confirmation card; more candidates remain.",
+        "finish_reason": "stop",
+    }
+
+
+assistant_tools.execute_tool_async = rescue_execute_async
+llm.chat = rescue_chat
+try:
+    rescue_res = asyncio.run(app._run_assistant_chat(
+        [{"role": "user", "content": "Find duplicate candidates."}],
+        llm.get_config(),
+    ))
+finally:
+    llm.chat = fake_chat
+    assistant_tools.execute_tool_async = real_execute_async
+rescue_props = [e.get("proposal") for e in (rescue_res.get("trace") or [])
+                if isinstance(e.get("proposal"), dict)]
+check("assistant turn: max rounds rescue still creates proposal cards",
+      rescue_res.get("status") == "ok"
+      and len(rescue_find_results) == app._ASSISTANT_MAX_ROUNDS
+      and any(
+          names == ["propose_dedup_hide"]
+          for names in rescue_tool_sets
+      )
+      and any(
+          f"release_a_id={rs_it}" in prompt
+          and f"release_b_id={rs_mb}" in prompt
+          and "featured/with/prod. artist suffix" in prompt
+          for prompt in rescue_prompts
+      )
+      and any(
+          p.get("kind") == "dedup_hide"
+          and (p.get("hide") or {}).get("release_id") == rs_it
+          for p in rescue_props
+      ),
+      repr((rescue_find_results, rescue_tool_sets, rescue_prompts, rescue_res)))
+
+# If even the rescue round only returns text claiming cards, the server must
+# not pass the false claim through to the user.
+rescue_claim_tool_sets = []
+
+
+async def rescue_claim_chat(messages, *, tools=None, config=None, **kwargs):
+    names = [
+        ((t.get("function") or {}).get("name") or "")
+        for t in (tools or [])
+    ]
+    rescue_claim_tool_sets.append(names)
+    if "find_dedup_candidates" in names:
+        count = sum(1 for m in messages if m.get("role") == "tool")
+        return {
+            "content": "",
+            "tool_calls": [{
+                "id": f"call_claim_find_{count}",
+                "type": "function",
+                "function": {
+                    "name": "find_dedup_candidates",
+                    "arguments": json.dumps({"offset": count * 25}),
+                },
+            }],
+            "finish_reason": "tool_calls",
+        }
+    return {
+        "content": "I've created confirmation cards for the plausible duplicates.",
+        "finish_reason": "stop",
+    }
+
+
+assistant_tools.execute_tool_async = rescue_execute_async
+llm.chat = rescue_claim_chat
+try:
+    claim_res = asyncio.run(app._run_assistant_chat(
+        [{"role": "user", "content": "Find duplicate candidates."}],
+        llm.get_config(),
+    ))
+finally:
+    llm.chat = fake_chat
+    assistant_tools.execute_tool_async = real_execute_async
+check("assistant turn: false card claim after rescue is replaced",
+      claim_res.get("status") == "ok"
+      and not app._assistant_claims_cards(claim_res.get("reply") or "")
+      and "did not create any new confirmation cards"
+          in str(claim_res.get("reply") or ""),
+      repr((rescue_claim_tool_sets, claim_res)))
+
+# Reproduce the end of the exported chat: the model replies "cards are
+# generated as interactive UI elements ... scroll up" without calling any
+# tool. The server must treat that as an unsupported card claim, retry with a
+# correction that forbids "scroll up" excuses, and get a real card created.
+sc_artist = mk_artist("Show Cards Artist")
+sc_mb = mk_release("musicbrainz", "Nightfall", "Single", "2024-12-01", sc_artist)
+sc_it = mk_release("itunes", "Nightfall (feat. Guest) - Single", "Single",
+                   "2024-12-01", sc_artist)
+show_calls = []
+
+
+async def show_cards_chat(messages, *, tools=None, config=None, **kwargs):
+    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    show_calls.append([
+        m.get("content") for m in messages if m.get("role") == "user"
+    ])
+    if not tool_msgs:
+        if any("scroll up" in str(m.get("content") or "")
+               and "Never tell the user" in str(m.get("content") or "")
+               for m in messages if m.get("role") == "user"):
+            return {
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_show_prop",
+                    "type": "function",
+                    "function": {
+                        "name": "propose_dedup_hide",
+                        "arguments": json.dumps({
+                            "release_a_id": sc_it,
+                            "release_b_id": sc_mb,
+                            "reason": "Same song with featured artist suffix.",
+                        }),
+                    },
+                }],
+                "finish_reason": "tool_calls",
+            }
+        return {
+            "content": (
+                "The confirmation cards are generated as interactive UI "
+                "elements within the chat history rather than as plain text. "
+                "If you don't see them immediately, please try scrolling up to "
+                "view the previous messages."
+            ),
+            "finish_reason": "stop",
+        }
+    return {
+        "content": "Prepared a confirmation card for Nightfall.",
+        "finish_reason": "stop",
+    }
+
+
+llm.chat = show_cards_chat
+try:
+    show_res = asyncio.run(app._run_assistant_chat(
+        [{"role": "user", "content": "you have not. show me the proposal cards"}],
+        llm.get_config(),
+    ))
+finally:
+    llm.chat = fake_chat
+show_props = [e.get("proposal") for e in (show_res.get("trace") or [])
+              if isinstance(e.get("proposal"), dict)]
+check("assistant turn: export 'scroll up' card claim retried into real card",
+      show_res.get("status") == "ok"
+      and "scroll" not in str(show_res.get("reply") or "").lower()
+      and len(show_calls) >= 3
+      and any(
+          "Never tell the user to scroll up" in str(content)
+          for call in show_calls for content in call
+      )
+      and any(
+          p.get("kind") == "dedup_hide"
+          and (p.get("hide") or {}).get("release_id") == sc_it
+          for p in show_props
+      ),
+      repr((show_calls, show_props, show_res)))
 
 # =====================================================================
 print("\n=== 13. configurable source priority + re-evaluation ===")

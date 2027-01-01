@@ -16,11 +16,14 @@ function openConfirmModal({ title, message, confirmLabel = "Confirm", onConfirm,
   confirmModalMessage.textContent = message || "";
   confirmModalYes.textContent = confirmLabel;
   confirmModal.classList.remove("hidden");
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
   confirmModalCancel.focus();
 }
 
 function closeConfirmModal() {
+  const wasOpen = !confirmModal.classList.contains("hidden");
   confirmModal.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   _confirmCallback = null;
   if (_confirmReturnFocus && _confirmReturnFocus.isConnected) {
     _confirmReturnFocus.focus();
@@ -93,13 +96,16 @@ function openLinkSourceModal(artistId, artistName, source) {
   linkSourceInput.placeholder = 'Artist name or link...';
   linkSourceResults.innerHTML = '<p class="status-msg">Searching...</p>';
   linkSourceModal.classList.remove("hidden");
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
   linkSourceInput.focus();
   linkSourceInput.select();
   searchLinkSource(linkSourceInput.value.trim());
 }
 
 function closeLinkSourceModal() {
+  const wasOpen = !linkSourceModal.classList.contains("hidden");
   linkSourceModal.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   _linkSearchSeq++;   // cancel any in-flight search
   currentLinkArtistId = null;
   currentLinkSource = "";
@@ -374,12 +380,15 @@ function openArtworkDownload(btn) {
   artworkDownloadBtn.disabled = false;
   artworkDownloadBtn.textContent = "Download";
   artworkModal.classList.remove("hidden");
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
   artworkDownloadBtn.focus();
 }
 
 function closeArtworkDownload() {
+  const wasOpen = !artworkModal.classList.contains("hidden");
   _artworkRequestSeq++;   // a closed dialog must not act on a late response
   artworkModal.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   artworkPreview.removeAttribute("src");
   _artworkTarget = null;
   if (_artworkReturnFocus && _artworkReturnFocus.isConnected) {
@@ -545,6 +554,7 @@ function openMusicBrainzSubmit(el) {
   _mbSubmitData = null;
   mbSubmitTitle.textContent = "Submit to MusicBrainz";
   mbSubmitModal.classList.remove("hidden");
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
   document.body.classList.add("modal-open");
   mbSubmitModal.setAttribute("aria-busy", "true");
   mbSubmitAckWrap.classList.add("hidden");
@@ -559,6 +569,7 @@ function closeMusicBrainzSubmit() {
   if (mbSubmitModal.classList.contains("hidden")) return;
   _mbSubmitSeq++;
   mbSubmitModal.classList.add("hidden");
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   mbSubmitModal.removeAttribute("aria-busy");
   document.body.classList.remove("modal-open");
   const focus = (_mbSubmitTarget && _mbSubmitTarget.returnFocus) || _mbSubmitLastFocus;

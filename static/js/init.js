@@ -1,6 +1,9 @@
 // --- Init ---
 restoreFeedFilters();     // apply saved feed filters before the first load
 initThemeUI();            // theme picker + custom color editor (themes.js)
+initInterfaceSoundAttributes();
+bindInterfaceSoundOutcomes();
+void initInterfaceSounds(); // optional synthesized UI layer; completion chime stays separate
 (async () => {
 await applyStartupArtistFilter();  // startup landing preference (Favourites vs All)
 

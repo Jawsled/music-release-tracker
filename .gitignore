@@ -1,22 +1,42 @@
+# Local environments and frontend tooling
 .venv/
 .venv-run/
-__pycache__/
-BACKUP/
-.cache/
+node_modules/
 .env
-.tmp-verify/
-.tmp-verify2/
-.cpu-test/
+.env.*
+!.env.example
 
-# dbs (personal data)
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Local runtime data and service caches
+.cache/
+BACKUP/
+assistant-export/
 *.db
 *.db-shm
 *.db-wal
 *.db-journal
 *.sqlite
 *.sqlite3
-assistant-export/
 
-# OS junk
+# Checkouts, ad hoc test scratch, and local QA captures
+.cpu-test/
+.tmp-*/
+tmp/
+tmp*/
+*.log
+/tmp-cleanup-proof.txt
+
+# Editors and operating-system files
+.vscode/
+.idea/
 Thumbs.db
 .DS_Store

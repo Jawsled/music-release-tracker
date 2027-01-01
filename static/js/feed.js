@@ -605,6 +605,15 @@ document.addEventListener("error", e => {
 function showToast(message, actionLabel, actionFn, timeout = 5000) {
   const container = document.getElementById("toast-container");
   if (!container) return;
+  // Only one cue for a completed outcome; initial loading hints (undefined)
+  // and informational messages stay quiet. The scan has its own completion cue.
+  const text = String(message || "");
+  const blocked = /\b(?:configure|not configured|not available|not supported|disabled|blocked|unavailable)\b/i.test(text);
+  const outcome = /\bpartly\b/i.test(text) || blocked ? "warning"
+    : /\b(?:could not|couldn't|cannot|can't|failed)\b/i.test(text) ? "error"
+    : /\b(?:already tracked|already linked|copied|downloaded|saved|restored|added|linked|exported|connected|cleared|undone)\b/i.test(text) ? "success"
+    : /\b(?:stopped|wait for|enter a|select an|no .*found|no response)\b/i.test(text) ? "warning" : undefined;
+  if (outcome && typeof pulseInterfaceSound === "function") pulseInterfaceSound(outcome, outcome === "success" ? "subtle" : "normal");
   const el = document.createElement("div");
   el.className = "toast";
   const dismiss = () => {
@@ -630,6 +639,7 @@ function toggleArtistDropdown() {
   if (hidden) {
     renderArtistDropdown();
     artistDropdownMenu.classList.remove("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open", "normal");
     filterArtistBtn.setAttribute("aria-expanded", "true");
     artistFilterSearch.value = "";
     artistFilterSearch.focus();
@@ -640,7 +650,9 @@ function toggleArtistDropdown() {
 }
 
 function closeArtistDropdown() {
+  const wasOpen = !artistDropdownMenu.classList.contains("hidden");
   artistDropdownMenu.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   filterArtistBtn.setAttribute("aria-expanded", "false");
   filterArtistBtn.style.borderColor = "";
   _dropdownFocusIdx = -1;
@@ -795,6 +807,7 @@ function toggleTrackedDropdown() {
   if (hidden) {
     renderTrackedDropdown();
     trackedDropdownMenu.classList.remove("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open", "normal");
     filterTrackedBtn.setAttribute("aria-expanded", "true");
     trackedFilterSearch.value = "";
     trackedFilterSearch.focus();
@@ -806,7 +819,9 @@ function toggleTrackedDropdown() {
 
 function closeTrackedDropdown() {
   if (!trackedDropdownMenu) return;
+  const wasOpen = !trackedDropdownMenu.classList.contains("hidden");
   trackedDropdownMenu.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   if (filterTrackedBtn) {
     filterTrackedBtn.setAttribute("aria-expanded", "false");
     filterTrackedBtn.style.borderColor = "";

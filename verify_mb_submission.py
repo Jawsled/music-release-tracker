@@ -104,6 +104,10 @@ async def _stub_tracks(row, fallback_id):
 
 
 app._fetch_source_tracks = _stub_tracks
+# Modular app: the submission preview resolves its track fetcher through
+# this hook so the stub is picked up without changing the verification logic.
+app.mrt_app.releases._fetch_source_tracks = _stub_tracks
+app.mrt_app.services._fetch_source_tracks = _stub_tracks
 
 
 def clear_caches():

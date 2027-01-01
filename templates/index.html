@@ -7,7 +7,7 @@
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <script src="/static/js/themes.js?v=1"></script>
     <script>if (typeof applyCachedTheme === "function") applyCachedTheme();</script>
-<link rel="stylesheet" href="/static/style.css?v=83">
+<link rel="stylesheet" href="/static/style.css?v=84">
 </head>
 <body>
     <header class="app-header">
@@ -77,6 +77,22 @@
                                 <button type="button" class="link-btn" id="theme-custom-reset">Reset to <span id="theme-custom-reset-label">Warm</span></button>
                             </div>
                         </div>
+                    </section>
+                    <section class="settings-subsection" id="settings-interface-sounds" aria-labelledby="interface-sounds-heading">
+                        <h4 id="interface-sounds-heading">Sound</h4>
+                        <p class="settings-hint">Synthesized sounds for clicks, check results, and other verified actions. Only plays after you interact with the page. Changes save in this browser.</p>
+                        <div class="interface-sound-controls">
+                            <label class="settings-toggle">
+                                <input type="checkbox" id="interface-sounds-enabled" role="switch" aria-describedby="interface-sounds-status" checked>
+                                <span class="settings-toggle-label">Interface sounds</span>
+                            </label>
+                            <div class="interface-sound-volume">
+                                <label for="interface-sound-volume">Sound volume</label>
+                                <input type="range" id="interface-sound-volume" min="0" max="100" step="1" value="35" aria-label="Interface sound volume" aria-valuetext="35%">
+                                <button type="button" class="link-btn" id="interface-sound-preview">Preview</button>
+                            </div>
+                        </div>
+                        <span id="interface-sounds-status" class="settings-status interface-sounds-status" role="status">Loading sound controls…</span>
                     </section>
                     <section class="settings-subsection" aria-label="Sources">
                         <h4>Sources</h4>
@@ -667,15 +683,16 @@
     <script>window.__MB_SUBMIT_RETURN__ = {{ mb_submit_return | tojson }};</script>
     {% endif %}
     <script src="/static/js/core.js?v=33"></script>
-    <script src="/static/js/feed.js?v=64"></script>
-    <script src="/static/js/artists.js?v=39"></script>
-    <script src="/static/js/check.js?v=35"></script>
+    <script src="/static/js/feed.js?v=65"></script>
+    <script src="/static/js/artists.js?v=40"></script>
+    <script src="/static/js/check.js?v=36"></script>
     <script src="/static/js/misc.js?v=24"></script>
     <script src="/static/js/panels.js?v=42"></script>
-    <script src="/static/js/assistant.js?v=26"></script>
-    <script src="/static/js/modal.js?v=35"></script>
+    <script src="/static/js/assistant.js?v=27"></script>
+    <script src="/static/js/modal.js?v=36"></script>
     <script src="/static/js/calendar.js?v=2"></script>
-    <script src="/static/js/init.js?v=31"></script>
+    <script src="/static/js/sound.js?v=2"></script>
+    <script src="/static/js/init.js?v=33"></script>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>

@@ -618,6 +618,18 @@ def _dedup_candidate_release(row: dict) -> dict:
 
 
 def _dedup_track_count(row: dict) -> int:
+    """Track total for a dedup card, across all sources.
+
+    Prefer the source's stored ``track_count`` (iTunes, Deezer, Bandcamp,
+    SoundCloud and MusicBrainz all persist it) and fall back to counting a
+    stored ``track_titles`` list for rows imported before track_count existed.
+    """
+    try:
+        count = int(row.get("track_count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    if count > 0:
+        return count
     raw = row.get("track_titles")
     if isinstance(raw, list):
         return len([t for t in raw if str(t).strip()])
@@ -691,11 +703,14 @@ def _dedup_proposal_release(row: dict) -> dict:
 
 
 _MAX_CANDIDATES_PER_PAGE = 25
+_DEFAULT_CANDIDATES_PER_PAGE = 25
 
 
-def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
+def tool_find_dedup_candidates(limit: int = _DEFAULT_CANDIDATES_PER_PAGE, offset: int = 0) -> dict:
     """Return heuristic duplicate pairs among currently visible releases."""
-    requested = _parse_int(limit, "limit", default=10, minimum=1)
+    requested = _parse_int(
+        limit, "limit", default=_DEFAULT_CANDIDATES_PER_PAGE, minimum=1
+    )
     capped = min(int(requested), _MAX_CANDIDATES_PER_PAGE)
     start = _parse_int(offset, "offset", default=0, minimum=0)
     pairs, stats = dedup_ai.generate_candidate_pairs(include_all=True)
@@ -714,6 +729,18 @@ def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
     consumed = start + len(candidates)
     has_more = consumed < total
     next_offset = consumed if has_more else None
+    if has_more:
+        next_page_hint = (
+            "If none of this page's pairs are plausible duplicates, do NOT stop "
+            "or say there are no duplicates: call find_dedup_candidates again "
+            f"with offset={next_offset} (limit={capped}) in this same turn and "
+            "keep paging until you find plausible pairs or has_more=false."
+        )
+    else:
+        next_page_hint = (
+            "This was the last page; has_more=false means the candidate list is "
+            "exhausted."
+        )
     note = (
         "Heuristic candidate pairs among visible releases only. These are "
         "not AI verdicts and nothing is hidden. Pairs whose titles describe "
@@ -724,11 +751,20 @@ def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
         "decision (dismissed as Not a duplicate or confirmed) are skipped. "
         "At most "
         f"{_MAX_CANDIDATES_PER_PAGE} pairs are returned per call; use "
-        "offset=next_offset when has_more=true to page through the rest. For "
-        "each pair you judge plausible, call propose_dedup_hide immediately "
-        "in this turn with release_a_id and release_b_id to show a "
-        "confirmation card in the chat. Do not ask the user for permission "
-        "before proposing: the card is the confirmation step."
+        "offset=next_offset when has_more=true to page through the rest. "
+        "A single page having no plausible pairs never means the whole "
+        "candidate list is empty: if has_more=true, keep calling with "
+        "offset=next_offset until you find plausible pairs to propose or "
+        "has_more=false. For each pair you judge plausible, call "
+        "propose_dedup_hide immediately in this turn with release_a_id and "
+        "release_b_id to show a confirmation card in the chat. Propose "
+        "every plausible pair individually, not one card per song/duplicate "
+        "group: if the same song or keeper appears with several copies "
+        "(different platforms, or separate store entries with different "
+        "IDs), propose EVERY remaining copy in this turn. Each card hides "
+        "only one release row, so skipped copies resurface on the next run. "
+        "Do not ask the user for permission before proposing: the card is "
+        "the confirmation step."
     )
     if requested > capped:
         note += f" Requested limit {requested} was capped at {capped}."
@@ -737,8 +773,10 @@ def tool_find_dedup_candidates(limit: int = 10, offset: int = 0) -> dict:
         "total_candidates": total,
         "offset": start,
         "returned": len(candidates),
+        "limit": capped,
         "has_more": has_more,
         "next_offset": next_offset,
+        "next_page_hint": next_page_hint,
         "truncated": has_more,
         "note": note,
         "candidates": candidates,
@@ -1758,12 +1796,19 @@ _TOOLS = (
             "7 days). Does NOT call the model and hides nothing; pairs that "
             "already have an AI dedup suggestion or a persisted decision "
             "(dismissed as Not a duplicate / confirmed) are skipped. Returns "
-            "at most 25 pairs per call; support paging with offset and check "
-            "has_more/next_offset. Use this when asked whether there are "
+            "at most 25 pairs per call (default 25); support paging with "
+            "offset and check has_more/next_offset. If a page has no "
+            "plausible pairs and has_more is true, keep calling this tool "
+            "with offset=next_offset in the same turn until you find "
+            "plausible pairs or has_more=false - never stop after one "
+            "non-matching page. Use this when asked whether there are "
             "items that could be duplicates (NOT for a request to run regular/"
             "rule-based dedup, which uses run_regular_dedup), then call "
             "propose_dedup_hide immediately in the same turn for each "
-            "plausible pair to create confirmation cards. Do not ask the user "
+            "plausible pair to create confirmation cards. Propose every "
+            "remaining copy of a duplicate group individually (multiple "
+            "platforms or separate store IDs alongside the same keeper) - "
+            "never collapse a group to one card. Do not ask the user "
             "for permission before proposing; the card is the confirmation "
             "step. Hidden releases are already hidden duplicates, not "
             "candidates."
@@ -1772,7 +1817,7 @@ _TOOLS = (
         "input_schema": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum candidate pairs to return (default 10; values above 25 are capped)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum candidate pairs to return (default 25; values above 25 are capped)."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Index of the first candidate pair to return (default 0; use next_offset for the next page)."},
             },
         },

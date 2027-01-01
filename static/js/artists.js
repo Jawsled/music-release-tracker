@@ -453,6 +453,7 @@ async function addArtist(artist, btn) {
   if (sourcesToAdd.length === 0) {
     btn.textContent = "No enabled source";
     btn.disabled = false;
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("warning", "normal");
     showToast("Enable a source or choose an artist with an enabled identifier");
     return;
   }

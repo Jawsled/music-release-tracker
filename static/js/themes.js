@@ -503,6 +503,10 @@ function _syncThemeUI() {
   }
 }
 
+function _playThemeSelectionSound() {
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("select");
+}
+
 function _selectTheme(themeId) {
   if (themeId === THEME_CUSTOM_ID) {
     if (!_customTheme) {
@@ -547,7 +551,10 @@ function initThemeUI() {
 
   grid.addEventListener("click", e => {
     const btn = e.target.closest(".theme-preset");
-    if (btn) _selectTheme(btn.dataset.themeId);
+    if (!btn) return;
+    const changed = btn.getAttribute("aria-pressed") !== "true";
+    _selectTheme(btn.dataset.themeId);
+    if (changed) _playThemeSelectionSound();
   });
 
   const baseSelect = document.getElementById("theme-custom-base");

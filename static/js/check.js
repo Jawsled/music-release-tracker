@@ -304,6 +304,7 @@ window.togglePauseCheck = function () {
 
 function runCheck(skip = 0, failedIds = null, artistFilter = null) {
   if (activeSource) activeSource.close(); // Close any lingering connection
+  if (backgroundScanActive) return; // The server is already checking; poll that run instead.
 
   scanRunning = true;
   currentSkip = skip;
@@ -361,6 +362,7 @@ function runCheck(skip = 0, failedIds = null, artistFilter = null) {
   let totalArtists = null;
 
   source.onmessage = event => {
+    if (activeSource !== source) return; // Ignore a late message from a closed/resumed stream.
     const data = JSON.parse(event.data);
 
     if (data.type === "progress") {
@@ -402,6 +404,7 @@ function runCheck(skip = 0, failedIds = null, artistFilter = null) {
       _updateCheckBtn();
       _updateGlobalScanIndicator();
       popupTitle.textContent = "Error";
+      if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("error");
       checkProgressText.textContent = data.message;
       checkProgressText.className = "check-progress-text error";
     } else if (data.type === "done") {
@@ -480,6 +483,7 @@ function runCheck(skip = 0, failedIds = null, artistFilter = null) {
         selectedFailedIds: _normalizeIds(data.selected_failed_ids),
         failedCount,
       });
+      if (typeof pulseInterfaceSound === "function") pulseInterfaceSound(failedCount > 0 ? "warning" : "success");
 
       // Reset state for next scan
       partialSummary = [];
@@ -488,13 +492,16 @@ function runCheck(skip = 0, failedIds = null, artistFilter = null) {
   };
 
   source.onerror = () => {
+    if (activeSource !== source) return; // A pause or a newer run already detached this stream.
     if (!scanPaused) { // Don't error out when we intentionally closed it (pause)
+      source.close();
       scanRunning = false;
       activeSource = null;
       pauseBtn.classList.add("hidden");
       _updateCheckBtn();
       _updateGlobalScanIndicator();
       popupTitle.textContent = "Error";
+      if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("error");
       checkProgressText.textContent = "Connection lost.";
       checkProgressText.className = "check-progress-text error";
     }
@@ -690,12 +697,20 @@ function _showBackgroundScanProgress(status) {
   backgroundScanActive = true;
   backgroundScanStatus = status;
   const total = Number(status.total) || 0;
-  const completed = Number(status.completed) || 0;
-  const pct = total > 0 ? Math.round((100 * completed) / total) : 0;
+  const completed = total > 0 ? Number(status.completed) || 0 : 0;
+  const pct = Math.min(100, Math.round((100 * completed) / total)) || 0;
   const parsed = parseProgressMessage(status.message);
   _updateGlobalScanIndicator(total > 0 ? `Checking ${pct}%` : "Checking…");
   checkBtn.innerHTML = `<span class="check-spinner" aria-hidden="true"></span> Checking…`;
   if (checkPopup.classList.contains("hidden")) return;
+  // Clear results and retry controls left over from an earlier UI run.
+  summaryBody.innerHTML = "";
+  summaryBody.classList.add("hidden");
+  if (summaryActions) summaryActions.classList.add("hidden");
+  const failedBody = document.getElementById("failed-body");
+  if (failedBody) { failedBody.innerHTML = ""; failedBody.classList.add("hidden"); }
+  const retryBtn = document.getElementById("retry-failed-btn");
+  if (retryBtn) retryBtn.style.display = "none";
   pauseBtn.classList.add("hidden"); // background runs cannot be paused
   popupTitle.textContent = total > 0 ? `Checking… ${pct}%` : "Checking…";
   checkProgressBar.style.width = pct + "%";
@@ -726,6 +741,9 @@ function _endBackgroundScanUi(status) {
   lastFailed = failed;
   if (checkPopup.classList.contains("hidden")) return;
   pauseBtn.classList.add("hidden");
+  summaryBody.innerHTML = "";
+  summaryBody.classList.add("hidden");
+  if (summaryActions) summaryActions.classList.add("hidden");
   const totalNew = summary.reduce(
     (sum, s) => sum + (Array.isArray(s.new_releases) ? s.new_releases.length : 0),
     0
@@ -769,7 +787,11 @@ function _endBackgroundScanUi(status) {
     summaryBody.innerHTML = renderSummary(summary);
     summaryBody.classList.remove("hidden");
     if (summaryActions) summaryActions.classList.remove("hidden");
+  } else {
+    lastSummary = [];
   }
+  const partial = failedCount > 0;
+  if (typeof pulseInterfaceSound === "function") pulseInterfaceSound(partial ? "warning" : "success");
 }
 
 async function _adoptCompletedBackgroundScan(status) {

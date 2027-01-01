@@ -1109,11 +1109,13 @@ async function loadAssistantStatus() {
 
 function toggleAssistantPanel() {
   if (assistantPanel.classList.contains("hidden")) {
+    const otherWasOpen = !logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden");
     _lastFocusedEl = document.activeElement;
     logsPanel.classList.add("hidden");
     settingsPanel.classList.add("hidden");
     stopLogsRefresh();
     assistantPanel.classList.remove("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound(otherWasOpen ? "close" : "open", "normal");
     updateSidePanels();
     _renderAssistantMessages();
     if (_assistantSavedScrollTop == null) {
@@ -1131,16 +1133,19 @@ function toggleAssistantPanel() {
     else assistantPanel.querySelector(".popup-close-btn").focus();
   } else {
     assistantPanel.classList.add("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
     updateSidePanels();
   }
 }
 
 function openAssistantSettings() {
-  if (!assistantPanel.classList.contains("hidden")) {
+  const assistantWasOpen = !assistantPanel.classList.contains("hidden");
+  if (assistantWasOpen) {
     assistantPanel.classList.add("hidden");
     updateSidePanels();
   }
   if (settingsPanel.classList.contains("hidden")) toggleSettingsPanel();
+  if (assistantWasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   const section = document.getElementById("settings-assistant-section");
   if (section) section.open = true;
   if (section && typeof section.scrollIntoView === "function") {
@@ -1745,11 +1750,13 @@ async function testAssistantConnection() {
     }
     statusEl.textContent = `Connected: ${data.model}`;
     statusEl.className = "settings-status success";
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("success");
     showToast(`AI assistant connected (${data.model})`);
     loadAssistantStatus();
   } catch (err) {
     statusEl.textContent = (err && err.message) || "Connection failed";
     statusEl.className = "settings-status error";
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("error");
     showToast("AI connection test failed");
   } finally {
     if (btn) btn.disabled = false;

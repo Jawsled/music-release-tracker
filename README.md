@@ -221,6 +221,8 @@ Do not point `run.py` at uv's `.venv`. The two launch methods intentionally use 
 
 Icons by [thesvg.org](https://thesvg.org), [simpleicons.org](https://simpleicons.org), [tabler.io](https://tabler.io) and [iconmind](https://iconmind.dev/)
 
+Interface sounds use [ruido](https://github.com/AnaArsonist/ruido) by AnaArsonist, MIT licensed. Its [license](static/vendor/ruido/LICENSE) is included with the local copy.
+
 ## Disclosure on LLM Use
 
 - The original release by Katemptiness was co-authored with Claude.

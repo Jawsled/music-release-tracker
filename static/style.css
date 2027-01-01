@@ -2402,6 +2402,13 @@ h2 { font-size: 1rem; color: var(--text-muted); margin-bottom: 0.75rem; font-wei
     font-family: inherit;
 }
 .theme-custom-select:focus { outline: none; border-color: var(--accent); }
+#interface-sounds-heading { scroll-margin-top: 0.75rem; }
+.interface-sound-controls { display: grid; gap: 0.65rem; }
+.interface-sound-controls .settings-toggle { width: 100%; box-sizing: border-box; }
+.interface-sound-volume { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; font-size: 0.8rem; color: var(--text-muted); }
+.interface-sound-volume input[type="range"] { flex: 1 1 6rem; min-width: 4rem; accent-color: var(--accent); }
+.interface-sound-volume input[type="range"]:disabled { opacity: 0.5; cursor: not-allowed; }
+.interface-sounds-status { display: block; min-height: 1.25em; margin: 0.4rem 0 0; color: var(--text-faint); }
 .theme-custom-hint { margin-bottom: 0.55rem; }
 .theme-custom-group + .theme-custom-group { margin-top: 0.6rem; }
 .theme-custom-group-title {

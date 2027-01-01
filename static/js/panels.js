@@ -102,10 +102,12 @@ function restoreSettingsFocus() {
 }
 
 function closeSidePanels() {
+  const wasOpen = !logsPanel.classList.contains("hidden") || !settingsPanel.classList.contains("hidden") || !assistantPanel.classList.contains("hidden");
   const settingsWasOpen = !settingsPanel.classList.contains("hidden");
   logsPanel.classList.add("hidden");
   settingsPanel.classList.add("hidden");
   assistantPanel.classList.add("hidden");
+  if (wasOpen && typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
   stopLogsRefresh();
   updateSidePanels();
   if (settingsWasOpen) restoreSettingsFocus();
@@ -122,11 +124,13 @@ function toggleLogsPanel() {
     settingsPanel.classList.add("hidden");
     assistantPanel.classList.add("hidden");
     logsPanel.classList.remove("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
     updateSidePanels();
     startLogsRefresh();
     logsPanel.querySelector(".popup-close-btn").focus();
   } else {
     logsPanel.classList.add("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
     stopLogsRefresh();
     updateSidePanels();
   }
@@ -224,11 +228,13 @@ function toggleSettingsPanel() {
     assistantPanel.classList.add("hidden");
     stopLogsRefresh();
     settingsPanel.classList.remove("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("open");
     updateSidePanels();
     loadSettings();
     settingsPanel.querySelector(".popup-close-btn").focus();
   } else {
     settingsPanel.classList.add("hidden");
+    if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
     updateSidePanels();
     restoreSettingsFocus();
   }
@@ -244,6 +250,7 @@ document.addEventListener("click", e => {
     if (window.innerWidth > SIDE_PANEL_NARROW_MAX) return;
     if (!settingsPanel.contains(e.target) && !settingsBtn.contains(e.target)) {
       settingsPanel.classList.add("hidden");
+      if (typeof pulseInterfaceSound === "function") pulseInterfaceSound("close");
       updateSidePanels();
       restoreSettingsFocus();
     }
