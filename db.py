@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -21,6 +22,7 @@ ARTIST_BACKUP_KEEP = 30
 ARTIST_NOTE_POLICY_VERSION = 2
 
 _conn: sqlite3.Connection | None = None
+_conn_thread: int | None = None
 
 # While > 0, write helpers defer commits so a whole unit of work (one
 # artist's scan/import) lands in a single transaction. See batch().
@@ -131,9 +133,9 @@ def _maybe_commit():
 
 
 def get_db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        _conn = sqlite3.connect(DB_PATH)
+    global _conn, _conn_thread
+    if _conn is None or _conn_thread != threading.get_ident():
+        _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         # SQLite's LOWER()/LIKE only fold ASCII. Search and artist sorting
         # should also match accented letters ("edith" / "Édith"), so use a
@@ -148,6 +150,7 @@ def get_db() -> sqlite3.Connection:
         _conn.execute("PRAGMA temp_store = MEMORY")
         _conn.execute("PRAGMA cache_size = -20000")  # ~20 MB page cache
         _conn.execute("PRAGMA mmap_size = 268435456")  # 256 MB
+        _conn_thread = threading.get_ident()
     return _conn
 
 

@@ -10,8 +10,6 @@ from __future__ import annotations
 import sqlite3
 import sys
 import uuid
-import ctypes
-import threading
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -28,11 +26,13 @@ def isolated_db():
     import db
 
     orig_path, orig_conn = db.DB_PATH, db._conn
+    orig_thread = db._conn_thread
     orig_batch = db._batch_depth
     test_dir = ROOT / ".pytest_cache" / f"db-{uuid.uuid4().hex[:8]}"
     test_dir.mkdir(parents=True, exist_ok=True)
     db.DB_PATH = str(test_dir / "test.db")
     db._conn = None
+    db._conn_thread = None
     db._batch_depth = 0
     db.init_db()
     try:
@@ -41,6 +41,7 @@ def isolated_db():
         if db._conn is not None:
             db._conn.close()
         db.DB_PATH, db._conn = orig_path, orig_conn
+        db._conn_thread = orig_thread
         db._batch_depth = orig_batch
 
 
@@ -65,53 +66,23 @@ def anyio_backend():
 
 
 @pytest.fixture
-def api_client(isolated_db, monkeypatch):
+def api_client(isolated_db):
     """ASGI TestClient with the app's lifespan disabled.
 
-    The app is designed around one SQLite connection owned by the main event
-    loop thread; TestClient dispatches requests through a portal thread.
-    Startup work is tested separately, here we only allow cross-thread access
-    to that connection so endpoint behavior can be exercised directly.
+    TestClient dispatches requests through a portal thread. The database
+    connection is thread-handover safe, and each new test thread gets a fresh
+    connection to the same isolated database (see db.get_db).
     """
     from fastapi.testclient import TestClient
     import app
 
     original_lifespan = app.app.router.lifespan_context
     app.app.router.lifespan_context = lambda _: nullcontext()
-
-    # sqlite3.Connection.check_same_thread is a read-only C attribute. In
-    # CPython 3.13 the connection's thread id lives at PyObject offset 60
-    # (unsigned 32-bit). TestClient dispatches through a portal thread; keep
-    # the field synchronized to whichever thread is running the current request
-    # by patching sqlite3.connect to return a wrapper whose execute/cursor/
-    # commit/rollback/update methods set the connection's thread id first.
-    conn = isolated_db.get_db()
-    tid_field = ctypes.c_uint32.from_address(id(conn) + 60)
-
-    class _ThreadAgileConnection:
-        def __init__(self, real):
-            object.__setattr__(self, "_real", real)
-
-        def __getattr__(self, name):
-            attr = getattr(self._real, name)
-            if not callable(attr):
-                return attr
-
-            def _call(*args, **kwargs):
-                tid_field.value = threading.get_ident() & 0xFFFFFFFF
-                return attr(*args, **kwargs)
-
-            return _call
-
-    orig_get_db = isolated_db.get_db
-    monkeypatch.setattr(isolated_db, "get_db", lambda: _ThreadAgileConnection(orig_get_db()))
-    monkeypatch.setattr(app.db, "get_db", isolated_db.get_db)
     try:
-        with TestClient(app.app, raise_server_exceptions=True) as c:
-            yield c
+        with TestClient(app.app, raise_server_exceptions=True) as client:
+            yield client
     finally:
         app.app.router.lifespan_context = original_lifespan
-        tid_field.value = threading.get_ident() & 0xFFFFFFFF
 
 
 @pytest.fixture
